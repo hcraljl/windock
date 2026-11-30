@@ -149,6 +149,7 @@ public partial class MainWindow : Window
     readonly DispatcherTimer previewTimer = new() { Interval = TimeSpan.FromMilliseconds(450) };
     readonly DispatcherTimer closeTimer = new() { Interval = TimeSpan.FromMilliseconds(320) };
     readonly DispatcherTimer hideTimer = new() { Interval = TimeSpan.FromMilliseconds(850) };
+    readonly DispatcherTimer hotkeyWatchdog = new() { Interval = TimeSpan.FromSeconds(5) };
     readonly DispatcherTimer foregroundTimer = new() { Interval = TimeSpan.FromMilliseconds(75) };
     IntPtr lastExternalForeground;
     IntPtr clickForeground;
@@ -198,11 +199,11 @@ public partial class MainWindow : Window
         MouseLeave += (_, _) => ScheduleHide();
         hideTimer.Tick += (_, _) => { hideTimer.Stop(); if (settings.AutoHide && settings.DockLift <= 0 && !IsMouseOver && openMenus == 0 && appearanceWindow==null && addApplicationsWindow==null && preview == null) { hidden = true; Position(); } };
         shimmerTimer.Tick+=(_,_)=>PlayShimmer();
-        Loaded += (_, _) => { UpdateShortcut();Position(); DesktopIntegration.Blur(this,false); ScheduleHide();shimmerTimer.Start();PlayShimmer();if(HandlesGlobalShortcut){_=WarmApplicationCenter();todoTimer.Tick+=(_,_)=>CheckTodoReminder();todoTimer.Start();Dispatcher.BeginInvoke(new Action(CheckTodoReminder),DispatcherPriority.ApplicationIdle);} };
+        Loaded += (_, _) => { UpdateShortcut();Position(); DesktopIntegration.Blur(this,false); ScheduleHide();shimmerTimer.Start();PlayShimmer();if(HandlesGlobalShortcut){_=WarmApplicationCenter();todoTimer.Tick+=(_,_)=>CheckTodoReminder();todoTimer.Start();Dispatcher.BeginInvoke(new Action(CheckTodoReminder),DispatcherPriority.ApplicationIdle);hotkeyWatchdog.Tick+=(_,_)=>{try{VerifyShortcuts();}catch(Exception ex){ActivityStore.Write("快捷键自愈失败",message:ex.Message,error:ex);}};hotkeyWatchdog.Start();} };
         DpiChanged+=(_,_)=>Dispatcher.BeginInvoke(new Action(Position));
         SizeChanged += (_, _) => Position();
         SystemParameters.StaticPropertyChanged += DisplayChanged;
-        Closed += (_, _) => { closed = true;if(entryRefreshPending){entryRefreshPending=false;Save();}UnregisterHotKey(new WindowInteropHelper(this).Handle,0x5144);UnregisterHotKey(new WindowInteropHelper(this).Handle,0x5146);shimmerTimer.Stop();shimmer.BeginAnimation(OpacityProperty,null); runningTimer.Stop(); foregroundTimer.Stop(); hideTimer.Stop(); previewTimer.Stop(); closeTimer.Stop(); todoTimer.Stop(); preview?.Close(); CompositionTarget.Rendering -= MagnifyFrame;CompositionTarget.Rendering -= ReorderFrame;reorderItem=null;magnifying=false; magnifyValues.Clear(); magnifySpeeds.Clear(); SystemParameters.StaticPropertyChanged -= DisplayChanged; };
+        Closed += (_, _) => { closed = true;if(entryRefreshPending){entryRefreshPending=false;Save();}UnregisterHotKey(new WindowInteropHelper(this).Handle,0x5144);UnregisterHotKey(new WindowInteropHelper(this).Handle,0x5146);shimmerTimer.Stop();shimmer.BeginAnimation(OpacityProperty,null); runningTimer.Stop(); foregroundTimer.Stop(); hideTimer.Stop(); hotkeyWatchdog.Stop(); previewTimer.Stop(); closeTimer.Stop(); todoTimer.Stop(); preview?.Close(); CompositionTarget.Rendering -= MagnifyFrame;CompositionTarget.Rendering -= ReorderFrame;reorderItem=null;magnifying=false; magnifyValues.Clear(); magnifySpeeds.Clear(); SystemParameters.StaticPropertyChanged -= DisplayChanged; };
         Render();
     }
     static string SettingsPath()=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SuperDock","settings.json");

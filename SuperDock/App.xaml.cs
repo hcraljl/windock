@@ -29,9 +29,10 @@ public partial class App : Application
     public App()
     {
         ActivityStore.Write("程序启动",message:"windock 启动");
-        DispatcherUnhandledException+=(_,e)=>ActivityStore.Write("界面异常",message:e.Exception.Message,error:e.Exception);
+        // 常驻工具优先存活：UI 线程异常记录后继续保持运行，避免闪退导致全部全局快捷键失效（低配机上尤其常见）。
+        DispatcherUnhandledException+=(_,e)=>{ActivityStore.Write("界面异常",message:e.Exception.Message,error:e.Exception);e.Handled=true;};
         AppDomain.CurrentDomain.UnhandledException+=(_,e)=>ActivityStore.Write("程序崩溃",message:"未处理异常",error:e.ExceptionObject as Exception);
-        System.Threading.Tasks.TaskScheduler.UnobservedTaskException+=(_,e)=>ActivityStore.Write("异步异常",message:e.Exception.Message,error:e.Exception);
+        System.Threading.Tasks.TaskScheduler.UnobservedTaskException+=(_,e)=>{ActivityStore.Write("异步异常",message:e.Exception.Message,error:e.Exception);e.SetObserved();};
         Exit+=(_,_)=>ActivityStore.Write("程序退出",message:"windock 退出");
     }
     [StructLayout(LayoutKind.Sequential)] struct CursorPoint {public int X,Y;}
