@@ -99,17 +99,28 @@ internal static class DeskPanels
         Hide(restoreIcons: true);
     }
 
-    static void KeepGroupOnWinD()
+    static void ToggleByWinD()
     {
-        // 盒子打开时接管 Win+D：保持桌面分组显示，不关闭盒子也不还原桌面图标；
-        // 盒子没打开时放行 Win+D，保持系统“显示桌面”的原生行为。
-        if (box is not { } win) return;
-        if (!win.IsVisible) win.Show();
+        // Win+D 作为桌面分组的显隐开关：只切换盒子可见性，不取消分组，也不还原桌面图标。
+        if (box is not { } win)
+        {
+            Show();
+            ActivityStore.Write("桌面整理", message: "Win+D 已显示桌面分组");
+            return;
+        }
+        if (win.IsVisible)
+        {
+            win.Hide();
+            DesktopIconHost.KeepHidden();
+            ActivityStore.Write("桌面整理", message: "Win+D 已隐藏桌面分组");
+            return;
+        }
         if (win.WindowState == WindowState.Minimized) win.WindowState = WindowState.Normal;
+        win.Show();
         SinkToDesktop(win);
         DesktopIconHost.KeepHidden();
         StartIconGuard();
-        ActivityStore.Write("桌面整理", message: "Win+D 已保持桌面分组");
+        ActivityStore.Write("桌面整理", message: "Win+D 已显示桌面分组");
     }
 
     static bool IsCloaked(Window win)
@@ -140,6 +151,7 @@ internal static class DeskPanels
         iconGuard.Tick += (_, _) =>
         {
             if (box is null || !DesktopIconHost.IsHidden) { StopIconGuard(); return; }
+            if (!box.IsVisible) return; // Win+D 主动隐藏分组时保留隐藏状态，不当作意外最小化
             if (box.WindowState == WindowState.Minimized || IsCloaked(box)) { CollapseByShowDesktop(box); return; }
             DesktopIconHost.KeepHidden();
         };
@@ -152,7 +164,8 @@ internal static class DeskPanels
         iconGuard = null;
     }
 
-    // 盒子打开时接管 Win+D：只收起桌面分组并还原桌面图标，不最小化用户已打开的窗口。
+    // Win+D 接管为桌面整理盒子的显隐开关；只吞掉 D，不吞 Win 抬起，避免 Win 键被系统认为一直按着，
+    // 导致后续 Alt+D/F1 等全局快捷键失效。吞掉 D 后补一次 Shift 轻敲，防止 Windows 把 Win 抬起识别成开始菜单。
     const int WH_KEYBOARD_LL = 13;
     const int VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_D = 0x44;
     delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -161,10 +174,11 @@ internal static class DeskPanels
     [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hhk);
     [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string? lpModuleName);
     static IntPtr winDHook;
     static LowLevelKeyboardProc? winDProc;
-    static bool winKeyDown, swallowWinUp, winDToggleEnabled;
+    static bool winKeyDown, winDToggleEnabled;
 
     static void EnsureWinDHook()
     {
@@ -173,14 +187,14 @@ internal static class DeskPanels
         {
             winDProc = WinDKeyboardProc;
             winDHook = SetWindowsHookEx(WH_KEYBOARD_LL, winDProc, GetModuleHandle(null), 0);
-            winKeyDown = swallowWinUp = false;
+            winKeyDown = false;
         }
         catch { winDHook = IntPtr.Zero; winDProc = null; }
     }
 
     static void StopWinDHook()
     {
-        winKeyDown = swallowWinUp = false;
+        winKeyDown = false;
         winDProc = null;
         if (winDHook == IntPtr.Zero) return;
         try { UnhookWindowsHookEx(winDHook); } catch { }
@@ -188,6 +202,7 @@ internal static class DeskPanels
     }
 
     static bool WinKeyHeld() => (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+    static void TapShift() { keybd_event(0xA0, 0, 0, UIntPtr.Zero); keybd_event(0xA0, 0, 2, UIntPtr.Zero); }
 
     static IntPtr WinDKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
@@ -200,17 +215,11 @@ internal static class DeskPanels
                 bool down = msg is 0x100 or 0x104;
                 bool up = msg is 0x101 or 0x105;
                 if (down && (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN)) winKeyDown = true;
-                else if (up && (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN))
+                else if (up && (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN)) winKeyDown = false;
+                else if (down && info.vkCode == VK_D && (winKeyDown || WinKeyHeld()))
                 {
-                    bool swallow = swallowWinUp;
-                    winKeyDown = false;
-                    swallowWinUp = false;
-                    if (swallow) return (IntPtr)1;
-                }
-                else if (down && info.vkCode == VK_D && (winKeyDown || WinKeyHeld()) && box is not null)
-                {
-                    swallowWinUp = true;
-                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(new Action(KeepGroupOnWinD));
+                    TapShift();
+                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(new Action(ToggleByWinD));
                     return (IntPtr)1;
                 }
             }
