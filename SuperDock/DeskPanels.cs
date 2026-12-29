@@ -99,11 +99,17 @@ internal static class DeskPanels
         Hide(restoreIcons: true);
     }
 
-    static void ToggleByWinD()
+    static void KeepGroupOnWinD()
     {
-        // 只在盒子打开时接管 Win+D：收起盒子并还原桌面图标，由盒子自己吞掉这次按键避免最小化其他窗口；
+        // 盒子打开时接管 Win+D：保持桌面分组显示，不关闭盒子也不还原桌面图标；
         // 盒子没打开时放行 Win+D，保持系统“显示桌面”的原生行为。
-        if (box is { } win) CollapseByShowDesktop(win);
+        if (box is not { } win) return;
+        if (!win.IsVisible) win.Show();
+        if (win.WindowState == WindowState.Minimized) win.WindowState = WindowState.Normal;
+        SinkToDesktop(win);
+        DesktopIconHost.KeepHidden();
+        StartIconGuard();
+        ActivityStore.Write("桌面整理", message: "Win+D 已保持桌面分组");
     }
 
     static bool IsCloaked(Window win)
@@ -204,7 +210,7 @@ internal static class DeskPanels
                 else if (down && info.vkCode == VK_D && (winKeyDown || WinKeyHeld()) && box is not null)
                 {
                     swallowWinUp = true;
-                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(new Action(ToggleByWinD));
+                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(new Action(KeepGroupOnWinD));
                     return (IntPtr)1;
                 }
             }
@@ -315,6 +321,8 @@ internal sealed class DeskBoxWindow : Window
     bool dragging;
     string? lastLaunchPath;
     long lastLaunchTicks;
+    DispatcherTimer? clickTimer;
+    DeskOrganizer.DesktopItem? pendingClickItem;
 
     // 批量选择：Ctrl/Shift 点选、空白处拖框、Ctrl+A 全选；选中项可批量拖出或删除。
     readonly HashSet<string> selectedPaths = new(StringComparer.OrdinalIgnoreCase);
@@ -463,6 +471,7 @@ internal sealed class DeskBoxWindow : Window
         // 桌面又会因为原生图标被隐藏而空白——所以拒绝保持最小化，立即恢复并沉回。
         StateChanged += (_, _) => DeskPanels.OnBoxStateChanged(this);
         Closed += (_, _) => DeskPanels.NotifyClosedSafe(this);
+        Closed += (_, _) => CancelClickAction();
         Closed += (_, _) => SaveBounds();
         Loaded += (_, _) => StartAutoRefresh();
         Closed += (_, _) => StopAutoRefresh();
@@ -840,8 +849,9 @@ internal sealed class DeskBoxWindow : Window
             RefreshSelectionVisuals();
             plainClick = false;
         }
-        // 普通单击（未拖动、无修饰键）直接打开：整理盒子里的图标既是入口，也避免“点了没反应”的错觉。
-        if (plainClick && clicked is not null) LaunchOnce(clicked);
+        // 普通单击（未拖动、无修饰键）：延迟一个双击间隔再执行，程序已打开则切到已存在窗口，否则启动；
+        // 若用户紧接着双击，ClickCount==2 分支会取消这里的延迟动作并改为打开新窗口。
+        if (plainClick && clicked is not null) ScheduleClickAction(clicked);
         if (dragging || dragCandidate) ResetDrag();
     }
 
@@ -892,6 +902,7 @@ internal sealed class DeskBoxWindow : Window
                 SaveSortPrefs();
             }
             dragging = true;
+            CancelClickAction();
             collapseOnUpPath = null;
             dragTile.Opacity = .55;
             Mouse.OverrideCursor = Cursors.SizeAll;
@@ -2121,6 +2132,7 @@ internal sealed class DeskBoxWindow : Window
             if (e.ChangedButton != MouseButton.Left) return;
             if (e.ClickCount == 2)
             {
+                CancelClickAction();
                 SelectOnly(item);
                 LaunchOnce(item);
                 e.Handled = true;
@@ -2285,6 +2297,46 @@ internal sealed class DeskBoxWindow : Window
         menu.Items.Add(item);
     }
 
+    void ScheduleClickAction(DeskOrganizer.DesktopItem item)
+    {
+        CancelClickAction();
+        pendingClickItem = item;
+        clickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Math.Max(250, GetDoubleClickTime())) };
+        clickTimer.Tick += (_, _) =>
+        {
+            clickTimer?.Stop();
+            var target = pendingClickItem;
+            pendingClickItem = null;
+            clickTimer = null;
+            if (target is null) return;
+            if (!TryActivateRunning(target)) LaunchOnce(target);
+        };
+        clickTimer.Start();
+    }
+
+    void CancelClickAction()
+    {
+        clickTimer?.Stop();
+        clickTimer = null;
+        pendingClickItem = null;
+    }
+
+    bool TryActivateRunning(DeskOrganizer.DesktopItem item)
+    {
+        try
+        {
+            if (item.FullPath.StartsWith("::")) return false;
+            var target = RunningWindows.WindowTarget(item.FullPath);
+            if (!IOPath.GetExtension(target).Equals(".exe", StringComparison.OrdinalIgnoreCase)) return false;
+            var windows = RunningWindows.Find(target);
+            if (windows.Count == 0) return false;
+            RunningWindows.Activate(windows[0].Handle);
+            ActivityStore.Write("桌面整理", name: item.Name, target: item.FullPath, message: "切换到已打开窗口");
+            return true;
+        }
+        catch { return false; }
+    }
+
     void LaunchOnce(DeskOrganizer.DesktopItem item)
     {
         var now = Environment.TickCount64;
@@ -2325,6 +2377,7 @@ internal sealed class DeskBoxWindow : Window
 
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X; public int Y; }
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] static extern uint GetDoubleClickTime();
 
     /// <summary>右下角拖拽调大小：隐形热区，悬停时浮现细斜纹。</summary>
     void AttachResizeGrip()
