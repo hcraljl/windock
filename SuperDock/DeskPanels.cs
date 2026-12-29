@@ -96,17 +96,14 @@ internal static class DeskPanels
     {
         if (!ReferenceEquals(box, win)) return;
         ActivityStore.Write("桌面整理", message: "已随 Win+D 收起");
-        Hide(restoreIcons: false);
+        Hide(restoreIcons: true);
     }
 
     static void ToggleByWinD()
     {
-        if (box is not null) CollapseByShowDesktop(box);
-        else
-        {
-            ActivityStore.Write("桌面整理", message: "已随 Win+D 展开");
-            Show();
-        }
+        // 只在盒子打开时接管 Win+D：收起盒子并还原桌面图标，由盒子自己吞掉这次按键避免最小化其他窗口；
+        // 盒子没打开时放行 Win+D，保持系统“显示桌面”的原生行为。
+        if (box is { } win) CollapseByShowDesktop(win);
     }
 
     static bool IsCloaked(Window win)
@@ -204,7 +201,7 @@ internal static class DeskPanels
                     swallowWinUp = false;
                     if (swallow) return (IntPtr)1;
                 }
-                else if (down && info.vkCode == VK_D && (winKeyDown || WinKeyHeld()))
+                else if (down && info.vkCode == VK_D && (winKeyDown || WinKeyHeld()) && box is not null)
                 {
                     swallowWinUp = true;
                     System.Windows.Application.Current?.Dispatcher.BeginInvoke(new Action(ToggleByWinD));
@@ -316,6 +313,8 @@ internal sealed class DeskBoxWindow : Window
     DeskOrganizer.DesktopItem? dragItem;
     bool dragCandidate;
     bool dragging;
+    string? lastLaunchPath;
+    long lastLaunchTicks;
 
     // 批量选择：Ctrl/Shift 点选、空白处拖框、Ctrl+A 全选；选中项可批量拖出或删除。
     readonly HashSet<string> selectedPaths = new(StringComparer.OrdinalIgnoreCase);
@@ -824,6 +823,9 @@ internal sealed class DeskBoxWindow : Window
         // 关键：普通点击（按钮、标签、菜单）不能清鼠标捕获，
         // 否则 ButtonBase 收不到完整按下/抬起，会表现为所有按钮点了没反应。
         if (movingWindow) EndWindowMove();
+        var clicked = dragItem;
+        var plainClick = dragCandidate && !dragging && clicked is not null
+            && (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) == 0;
         if (dragging)
         {
             CommitOrder(ActiveGrid);
@@ -836,7 +838,10 @@ internal sealed class DeskBoxWindow : Window
             selectedPaths.Add(collapse);
             anchorPath = collapse;
             RefreshSelectionVisuals();
+            plainClick = false;
         }
+        // 普通单击（未拖动、无修饰键）直接打开：整理盒子里的图标既是入口，也避免“点了没反应”的错觉。
+        if (plainClick && clicked is not null) LaunchOnce(clicked);
         if (dragging || dragCandidate) ResetDrag();
     }
 
@@ -2049,6 +2054,7 @@ internal sealed class DeskBoxWindow : Window
         {
             CornerRadius = new CornerRadius(7),
             Background = Brushes.Transparent,
+            ToolTip = "单击打开 · 右键菜单 · 拖出可直接使用",
             Child = cell,
         };
         WireTile(hover, cell, item);
@@ -2116,7 +2122,7 @@ internal sealed class DeskBoxWindow : Window
             if (e.ClickCount == 2)
             {
                 SelectOnly(item);
-                Launch(item);
+                LaunchOnce(item);
                 e.Handled = true;
                 ResetDrag();
                 return;
@@ -2279,6 +2285,15 @@ internal sealed class DeskBoxWindow : Window
         menu.Items.Add(item);
     }
 
+    void LaunchOnce(DeskOrganizer.DesktopItem item)
+    {
+        var now = Environment.TickCount64;
+        if (string.Equals(lastLaunchPath, item.FullPath, StringComparison.OrdinalIgnoreCase) && now - lastLaunchTicks < 600) return;
+        lastLaunchPath = item.FullPath;
+        lastLaunchTicks = now;
+        Launch(item);
+    }
+
     static void Launch(DeskOrganizer.DesktopItem item)
     {
         try
@@ -2287,6 +2302,7 @@ internal sealed class DeskBoxWindow : Window
                 Process.Start(new ProcessStartInfo("explorer.exe", $"\"{item.FullPath}\""));
             else
                 Process.Start(new ProcessStartInfo(item.FullPath) { UseShellExecute = true });
+            ActivityStore.Write("桌面整理", name: item.Name, target: item.FullPath, message: "从整理盒子打开");
         }
         catch (Exception ex)
         {

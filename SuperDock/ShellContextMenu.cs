@@ -19,8 +19,8 @@ internal static class ShellContextMenu
         [PreserveSig] int BindToStorage(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
         [PreserveSig] int CompareIDs(IntPtr lParam, IntPtr pidl1, IntPtr pidl2);
         [PreserveSig] int CreateViewObject(IntPtr hwnd, ref Guid riid, out IntPtr ppv);
-        [PreserveSig] int GetAttributesOf(uint cidl, IntPtr[] apidl, ref uint attrs);
-        [PreserveSig] int GetUIObjectOf(IntPtr hwnd, uint cidl, IntPtr[] apidl, ref Guid riid, IntPtr reserved, out IntPtr ppv);
+        [PreserveSig] int GetAttributesOf(uint cidl, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] IntPtr[] apidl, ref uint attrs);
+        [PreserveSig] int GetUIObjectOf(IntPtr hwnd, uint cidl, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 1)] IntPtr[] apidl, ref Guid riid, IntPtr reserved, out IntPtr ppv);
         [PreserveSig] int GetDisplayNameOf(IntPtr pidl, uint flags, IntPtr name);
         [PreserveSig] int SetNameOf(IntPtr hwnd, IntPtr pidl, [MarshalAs(UnmanagedType.LPWStr)] string name, uint flags, out IntPtr outPidl);
     }
