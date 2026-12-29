@@ -50,7 +50,6 @@ internal static class DeskOrganizer
         var desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
         var publicDesktop = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
         var items = new List<DesktopItem>();
-        var categoryNames = AllCategories.Select(CategoryName).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var root in new[] { desktop, publicDesktop })
         {
             if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
@@ -58,7 +57,6 @@ internal static class DeskOrganizer
             {
                 var name = Path.GetFileName(entry);
                 if (name is "desktop.ini" or "Desktop.ini") continue;
-                if (categoryNames.Contains(name)) continue; // 我们自己的分类文件夹
                 var isDirectory = Directory.Exists(entry);
                 items.Add(new DesktopItem(entry, name, Classify(entry, isDirectory), isDirectory));
             }
@@ -82,7 +80,6 @@ internal static class DeskOrganizer
         try
         {
             var seen = new HashSet<string>(items.Select(i => i.Name), StringComparer.OrdinalIgnoreCase);
-            var categoryNames = AllCategories.Select(CategoryName).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (SHGetDesktopFolderNs(out var ns) != 0) return;
             try
             {
@@ -98,7 +95,7 @@ internal static class DeskOrganizer
                             continue; // 桌面文件夹里的项已扫描过
                         var display = DisplayNameFromPidl(ns, pidl, 0 /*SHGDN_NORMAL*/);
                         var parse = DisplayNameFromPidl(ns, pidl, 0x8000 /*SHGDN_FORPARSING*/);
-                        if (string.IsNullOrEmpty(display) || categoryNames.Contains(display) || seen.Contains(display)) continue;
+                        if (string.IsNullOrEmpty(display) || seen.Contains(display)) continue;
                         if (VirtualBlacklist.Contains(display)) continue; // 控制面板/图库/库等用户不需要的项
                         seen.Add(display);
                         // 虚拟系统项（此电脑/回收站等）归快捷方式；特殊文件夹链接（Admin/音乐/下载等）按目录归类

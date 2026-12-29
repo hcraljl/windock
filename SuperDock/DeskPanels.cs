@@ -136,7 +136,7 @@ internal static class DeskPanels
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd,int command);
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
-    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int size=4);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd,int attr,ref int value,int size);
 
     /// <summary>被 Win+D/显示桌面隐身（DWM Cloak）时主动解除；盒子是桌面图标的替身，不能被隐身。</summary>
@@ -146,12 +146,12 @@ internal static class DeskPanels
         {
             var hwnd=new System.Windows.Interop.WindowInteropHelper(win).Handle;
             if(hwnd==IntPtr.Zero)return;
-            if(DwmGetWindowAttribute(hwnd,14 /*DWMWA_CLOAKED*/,out int cloaked)!=0||cloaked==0)return;
+            if(DwmGetWindowAttribute(hwnd,14 /*DWMWA_CLOAKED*/,out int cloaked,4)!=0||cloaked==0)return;
             int off=0;
             DwmSetWindowAttribute(hwnd,13 /*DWMWA_CLOAK*/,ref off,4);
             ShowWindow(hwnd,5 /*SW_SHOW*/);
             SetWindowPos(hwnd,(IntPtr)1,0,0,0,0,0x0001|0x0002|0x0010|0x0004);
-            if(DwmGetWindowAttribute(hwnd,14,out cloaked)==0&&cloaked!=0)
+            if(DwmGetWindowAttribute(hwnd,14,out cloaked,4)==0&&cloaked!=0)
                 ActivityStore.Write("桌面整理",message:"Win+D 隐藏无法自动解除，请再按一次 Win+D");
             else ActivityStore.Write("桌面整理",message:"已解除 Win+D 隐藏");
         }
@@ -1917,6 +1917,20 @@ internal sealed class DeskBoxWindow : Window
         catch { /* 顺序保存失败不影响拖拽 */ }
     }
 
+    async void LoadIconAsync(Image image, DeskOrganizer.DesktopItem item, int pixelSize)
+    {
+        image.Source = ShellIcons.ForExtension(item.IsDirectory ? "folder" : IOPath.GetExtension(item.FullPath));
+        try
+        {
+            ImageSource? source = null;
+            if (pixelSize > 32 && ShellThumb.CanThumbnail(item.FullPath) && !item.IsDirectory)
+                source = await Task.Run(() => ShellThumb.Get(item.FullPath, pixelSize));
+            source ??= await ShellIcons.LoadAsync(item.FullPath);
+            if (source != null) image.Source = source;
+        }
+        catch { }
+    }
+
     FrameworkElement BuildIconCell(DeskOrganizer.DesktopItem item)
     {
         var cell = new StackPanel
@@ -1935,11 +1949,7 @@ internal sealed class DeskBoxWindow : Window
             Margin = new Thickness(0, 2, 0, 5),
         };
         RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
-        // 图片/视频优先取真实缩略图，其余取 shell 图标
-        var source = ShellThumb.CanThumbnail(item.FullPath) && !item.IsDirectory
-            ? ShellThumb.Get(item.FullPath, 128)
-            : null;
-        image.Source = source ?? ShellIcons.Load(item.FullPath) ?? ShellIcons.ForExtension(item.IsDirectory ? "folder" : IOPath.GetExtension(item.FullPath));
+        LoadIconAsync(image, item, 128);
         cell.Children.Add(image);
         cell.Children.Add(new TextBlock
         {
@@ -1973,7 +1983,7 @@ internal sealed class DeskBoxWindow : Window
 
         var image = new Image { Width = 22, Height = 22, VerticalAlignment = VerticalAlignment.Center };
         RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
-        image.Source = ShellIcons.Load(item.FullPath) ?? ShellIcons.ForExtension(item.IsDirectory ? "folder" : IOPath.GetExtension(item.FullPath));
+        LoadIconAsync(image, item, 32);
         row.Children.Add(image);
 
         var name = new TextBlock
