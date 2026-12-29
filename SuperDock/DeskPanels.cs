@@ -42,10 +42,15 @@ internal static class DeskPanels
 
     public static void Hide() => Hide(restoreIcons: true);
 
+    static bool skipIconRestoreOnClose;
+
     static void Hide(bool restoreIcons)
     {
         StopIconGuard();
-        box?.Close();
+        skipIconRestoreOnClose = !restoreIcons;
+        try { box?.Close(); }
+        catch { }
+        skipIconRestoreOnClose = false;
         box = null;
         if (restoreIcons && DesktopIconHost.IsHidden) DesktopIconHost.Restore();
     }
@@ -54,7 +59,7 @@ internal static class DeskPanels
     {
         StopIconGuard();
         if (ReferenceEquals(box, window)) box = null;
-        if (DesktopIconHost.IsHidden) DesktopIconHost.Restore();
+        if (!skipIconRestoreOnClose && DesktopIconHost.IsHidden) DesktopIconHost.Restore();
     }
 
     public static void Toggle()
@@ -69,17 +74,31 @@ internal static class DeskPanels
         else Hide();
     }
 
-    /// <summary>盒子被外部最小化（Win+D/最小化全部窗口）时立即恢复正常：
-    /// 盒子是桌面图标的替身，它消失而原生图标仍隐藏，桌面就会一片空白。</summary>
+    /// <summary>盒子被外部最小化（Win+D/最小化全部窗口）时收起并还原桌面图标，不再强行拉回。</summary>
     internal static void OnBoxStateChanged(DeskBoxWindow win)
     {
         if (win.WindowState != WindowState.Minimized) return;
         win.Dispatcher.BeginInvoke(new Action(() =>
         {
-            if (win.WindowState != WindowState.Minimized) return;
-            win.WindowState = WindowState.Normal;
-            SinkToDesktop(win);
+            if (!ReferenceEquals(box, win)) return;
+            CollapseByShowDesktop(win);
         }));
+    }
+
+    static void CollapseByShowDesktop(DeskBoxWindow win)
+    {
+        ActivityStore.Write("桌面整理", message: "已随 Win+D 收起");
+        Hide(restoreIcons: false);
+    }
+
+    static bool IsCloaked(Window win)
+    {
+        try
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(win).Handle;
+            return hwnd != IntPtr.Zero && DwmGetWindowAttribute(hwnd, 14 /*DWMWA_CLOAKED*/, out int cloaked, 4) == 0 && cloaked != 0;
+        }
+        catch { return false; }
     }
 
     /// <summary>程序退出时收起盒子并还原桌面图标（强杀场景靠启动时的孤儿状态恢复）。</summary>
@@ -91,16 +110,16 @@ internal static class DeskPanels
         if (DesktopIconHost.IsHidden) DesktopIconHost.Restore();
     }
 
-    /// <summary>面板开着时每 2 秒兜底隐藏一次：Explorer 刷新桌面重新显示图标时不会盖在面板上。</summary>
+    /// <summary>面板开着时定时兜底：Explorer 刷新桌面重新显示图标时不会盖在面板上；被 Win+D 隐藏时收起盒子并还原图标。</summary>
     static void StartIconGuard()
     {
         StopIconGuard();
-        iconGuard = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        EnsureWinDHook();
+        iconGuard = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         iconGuard.Tick += (_, _) =>
         {
             if (box is null || !DesktopIconHost.IsHidden) { StopIconGuard(); return; }
-            if (box.WindowState == WindowState.Minimized) OnBoxStateChanged(box); // 被最小化时拉回
-            UncloakIfNeeded(box); // 被 Win+D 隐身时解除
+            if (box.WindowState == WindowState.Minimized || IsCloaked(box)) { CollapseByShowDesktop(box); return; }
             DesktopIconHost.KeepHidden();
         };
         iconGuard.Start();
@@ -110,12 +129,83 @@ internal static class DeskPanels
     {
         iconGuard?.Stop();
         iconGuard = null;
+        StopWinDHook();
+    }
+
+    // 盒子打开时接管 Win+D：只收起桌面分组并还原桌面图标，不最小化用户已打开的窗口。
+    const int WH_KEYBOARD_LL = 13;
+    const int VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_D = 0x44;
+    delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)] struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public IntPtr dwExtraInfo; }
+    [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hhk);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+    [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string? lpModuleName);
+    static IntPtr winDHook;
+    static LowLevelKeyboardProc? winDProc;
+    static bool winKeyDown, swallowWinUp;
+
+    static void EnsureWinDHook()
+    {
+        if (winDHook != IntPtr.Zero) return;
+        try
+        {
+            winDProc = WinDKeyboardProc;
+            winDHook = SetWindowsHookEx(WH_KEYBOARD_LL, winDProc, GetModuleHandle(null), 0);
+            winKeyDown = swallowWinUp = false;
+        }
+        catch { winDHook = IntPtr.Zero; winDProc = null; }
+    }
+
+    static void StopWinDHook()
+    {
+        winKeyDown = swallowWinUp = false;
+        winDProc = null;
+        if (winDHook == IntPtr.Zero) return;
+        try { UnhookWindowsHookEx(winDHook); } catch { }
+        winDHook = IntPtr.Zero;
+    }
+
+    static bool WinKeyHeld() => (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+
+    static IntPtr WinDKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        try
+        {
+            if (nCode >= 0 && box is not null)
+            {
+                var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
+                int msg = wParam.ToInt32();
+                bool down = msg is 0x100 or 0x104;
+                bool up = msg is 0x101 or 0x105;
+                if (down && (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN)) winKeyDown = true;
+                else if (up && (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN))
+                {
+                    bool swallow = swallowWinUp;
+                    winKeyDown = false;
+                    swallowWinUp = false;
+                    if (swallow) return (IntPtr)1;
+                }
+                else if (down && info.vkCode == VK_D && (winKeyDown || WinKeyHeld()))
+                {
+                    var target = box;
+                    if (target is not null)
+                    {
+                        swallowWinUp = true;
+                        target.Dispatcher.BeginInvoke(new Action(() => { if (ReferenceEquals(box, target)) CollapseByShowDesktop(target); }));
+                        return (IntPtr)1;
+                    }
+                }
+            }
+        }
+        catch { }
+        return CallNextHookEx(winDHook, nCode, wParam, lParam);
     }
 
     /// <summary>
     /// 把盒子插到桌面层（z-order 沉底，桌面上、普通窗口下）。
-    /// Win+D“显示桌面”会用 DWM Cloak 把普通窗口隐身（不触发 StateChanged），
-    /// 由 StartIconGuard 的守护定时器检测 Cloaked 状态并主动解除。
+    /// Win+D“显示桌面”会用 DWM Cloak 把盒子隐藏，由 StartIconGuard 检测并收起盒子。
     /// </summary>
     public static void SinkToDesktop(Window win)
     {
@@ -134,29 +224,8 @@ internal static class DeskPanels
     }
 
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
-    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd,int command);
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int size=4);
-    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd,int attr,ref int value,int size);
-
-    /// <summary>被 Win+D/显示桌面隐身（DWM Cloak）时主动解除；盒子是桌面图标的替身，不能被隐身。</summary>
-    internal static void UncloakIfNeeded(DeskBoxWindow win)
-    {
-        try
-        {
-            var hwnd=new System.Windows.Interop.WindowInteropHelper(win).Handle;
-            if(hwnd==IntPtr.Zero)return;
-            if(DwmGetWindowAttribute(hwnd,14 /*DWMWA_CLOAKED*/,out int cloaked,4)!=0||cloaked==0)return;
-            int off=0;
-            DwmSetWindowAttribute(hwnd,13 /*DWMWA_CLOAK*/,ref off,4);
-            ShowWindow(hwnd,5 /*SW_SHOW*/);
-            SetWindowPos(hwnd,(IntPtr)1,0,0,0,0,0x0001|0x0002|0x0010|0x0004);
-            if(DwmGetWindowAttribute(hwnd,14,out cloaked,4)==0&&cloaked!=0)
-                ActivityStore.Write("桌面整理",message:"Win+D 隐藏无法自动解除，请再按一次 Win+D");
-            else ActivityStore.Write("桌面整理",message:"已解除 Win+D 隐藏");
-        }
-        catch { }
-    }
 }
 
 /// <summary>带分类标签的整理盒子窗口（真透明，壁纸透出）。</summary>

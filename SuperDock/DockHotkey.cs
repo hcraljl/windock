@@ -131,10 +131,6 @@ public partial class MainWindow
             // 手动唤出不立即排自动隐藏：开着“自动隐藏”时否则 850ms 后又被藏回去，看起来像快捷键失灵；鼠标离开后仍会照常隐藏
         }
     }
-    // 今日待办：主 Dock 每 30 秒检查到点未完成事项并弹窗提醒；弹窗引用挂在主窗口，避免多屏重复弹窗。
-    internal Window? TodoReminderWindow {get;set;}
-    readonly DispatcherTimer todoTimer=new(){Interval=TimeSpan.FromSeconds(30)};
-    void CheckTodoReminder()=>Dispatcher.BeginInvoke(new Action(()=>{if(!closed)TodoReminder.CheckAndShow(this,settings,()=>{Theme.Apply(settings.ThemeMode);Save();Render();});}));
     // 截图期间临时隐藏所有 Dock 窗口，避免自身入镜；结束后按原透明度还原。
     readonly List<(MainWindow Window,double Opacity)> captureHidden=[];
     internal void SuppressForCapture()
