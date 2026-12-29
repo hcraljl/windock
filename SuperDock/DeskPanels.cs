@@ -27,6 +27,12 @@ internal static class DeskPanels
 
     public static bool IsOpen => box is { };
 
+    public static void EnableWinDToggle(bool enabled)
+    {
+        winDToggleEnabled = enabled;
+        if (enabled) EnsureWinDHook(); else StopWinDHook();
+    }
+
     public static void Show()
     {
         Hide(restoreIcons: false);
@@ -42,16 +48,17 @@ internal static class DeskPanels
 
     public static void Hide() => Hide(restoreIcons: true);
 
-    static bool skipIconRestoreOnClose;
-
     static void Hide(bool restoreIcons)
     {
         StopIconGuard();
-        skipIconRestoreOnClose = !restoreIcons;
-        try { box?.Close(); }
-        catch { }
-        skipIconRestoreOnClose = false;
-        box = null;
+        var closing = box;
+        if (closing is not null)
+        {
+            closing.SuppressIconRestore = !restoreIcons;
+            box = null;
+            try { closing.Close(); }
+            catch { }
+        }
         if (restoreIcons && DesktopIconHost.IsHidden) DesktopIconHost.Restore();
     }
 
@@ -59,7 +66,7 @@ internal static class DeskPanels
     {
         StopIconGuard();
         if (ReferenceEquals(box, window)) box = null;
-        if (!skipIconRestoreOnClose && DesktopIconHost.IsHidden) DesktopIconHost.Restore();
+        if (!window.SuppressIconRestore && DesktopIconHost.IsHidden) DesktopIconHost.Restore();
     }
 
     public static void Toggle()
@@ -87,8 +94,19 @@ internal static class DeskPanels
 
     static void CollapseByShowDesktop(DeskBoxWindow win)
     {
+        if (!ReferenceEquals(box, win)) return;
         ActivityStore.Write("桌面整理", message: "已随 Win+D 收起");
         Hide(restoreIcons: false);
+    }
+
+    static void ToggleByWinD()
+    {
+        if (box is not null) CollapseByShowDesktop(box);
+        else
+        {
+            ActivityStore.Write("桌面整理", message: "已随 Win+D 展开");
+            Show();
+        }
     }
 
     static bool IsCloaked(Window win)
@@ -104,6 +122,7 @@ internal static class DeskPanels
     /// <summary>程序退出时收起盒子并还原桌面图标（强杀场景靠启动时的孤儿状态恢复）。</summary>
     public static void RestoreIconsOnExit()
     {
+        EnableWinDToggle(false);
         StopIconGuard();
         box?.Close();
         box = null;
@@ -114,7 +133,6 @@ internal static class DeskPanels
     static void StartIconGuard()
     {
         StopIconGuard();
-        EnsureWinDHook();
         iconGuard = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         iconGuard.Tick += (_, _) =>
         {
@@ -129,7 +147,6 @@ internal static class DeskPanels
     {
         iconGuard?.Stop();
         iconGuard = null;
-        StopWinDHook();
     }
 
     // 盒子打开时接管 Win+D：只收起桌面分组并还原桌面图标，不最小化用户已打开的窗口。
@@ -144,7 +161,7 @@ internal static class DeskPanels
     [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string? lpModuleName);
     static IntPtr winDHook;
     static LowLevelKeyboardProc? winDProc;
-    static bool winKeyDown, swallowWinUp;
+    static bool winKeyDown, swallowWinUp, winDToggleEnabled;
 
     static void EnsureWinDHook()
     {
@@ -173,7 +190,7 @@ internal static class DeskPanels
     {
         try
         {
-            if (nCode >= 0 && box is not null)
+            if (nCode >= 0 && winDToggleEnabled)
             {
                 var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
                 int msg = wParam.ToInt32();
@@ -189,13 +206,9 @@ internal static class DeskPanels
                 }
                 else if (down && info.vkCode == VK_D && (winKeyDown || WinKeyHeld()))
                 {
-                    var target = box;
-                    if (target is not null)
-                    {
-                        swallowWinUp = true;
-                        target.Dispatcher.BeginInvoke(new Action(() => { if (ReferenceEquals(box, target)) CollapseByShowDesktop(target); }));
-                        return (IntPtr)1;
-                    }
+                    swallowWinUp = true;
+                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(new Action(ToggleByWinD));
+                    return (IntPtr)1;
                 }
             }
         }
@@ -231,6 +244,7 @@ internal static class DeskPanels
 /// <summary>带分类标签的整理盒子窗口（真透明，壁纸透出）。</summary>
 internal sealed class DeskBoxWindow : Window
 {
+    internal bool SuppressIconRestore { get; set; }
     const double HeaderH = 44;
     const double Pad = 12;
     const double FallbackCollapsedHeight = 52;

@@ -232,7 +232,7 @@ internal sealed partial class AppearanceWindow : Window
                 Toggle("智能避让","其他窗口覆盖时退到后方；移到停靠边缘或按快捷键唤起",settings.SmartLayering,v=>settings.SmartLayering=v);
                 Toggle("自动隐藏","移出后隐藏，靠近边缘时显示",settings.AutoHide,v=>settings.AutoHide=v);
                 Toggle("悬浮预览","悬浮应用图标时显示窗口预览",settings.HoverWindowPreview,v=>settings.HoverWindowPreview=v);
-                Toggle("桌面整理","在 Dock 显示桌面分组入口，并在桌面右键菜单加入一键整理/一键还原",settings.ShowDeskOrganize,v=>{settings.ShowDeskOrganize=v;DeskTidy.Register(v);if(!v)DeskPanels.Hide();});
+                Toggle("桌面整理","在 Dock 显示桌面分组入口，并在桌面右键菜单加入一键整理/一键还原",settings.ShowDeskOrganize,v=>{settings.ShowDeskOrganize=v;DeskTidy.Register(v);DeskPanels.EnableWinDToggle(v);if(!v)DeskPanels.Hide();});
                 Toggle("拖动 Dock","按住图标或空白处向任意方向拖动整条 Dock，拖到屏幕边缘会吸附并切换停靠方向；按住 Ctrl 拖动仍可调整图标顺序",settings.DockDraggable,v=>settings.DockDraggable=v);
                 
     }

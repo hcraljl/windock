@@ -80,6 +80,12 @@ internal static class DesktopIconHost
         }
         if (!visible)
         {
+            // 图标已经被本程序隐藏（例如 Win+D 收起盒子后保留隐藏状态）：继续持有隐藏状态。
+            if (IsHidden && owned)
+            {
+                WriteState("hidden");
+                return;
+            }
             // 桌面图标本来就是关的（用户自己的设置）：不接管，关闭盒子时也不擅自打开。
             IsHidden = false;
             owned = false;
