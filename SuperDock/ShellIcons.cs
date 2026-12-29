@@ -58,6 +58,52 @@ internal static class ShellIcons
         if(image!=null) cache[target]=image;
         return image;
     }
+    public static ImageSource? ForExtension(string extension)
+    {
+        var ext = (extension ?? "").Trim().ToLowerInvariant();
+        if (ext.Length == 0) return null;
+        if (!ext.StartsWith('.') && ext != "folder") ext = "." + ext;
+        return cache.GetOrAdd("ext:" + ext, _ => LoadExtensionIcon(ext));
+    }
+    static ImageSource? LoadExtensionIcon(string ext)
+    {
+        try
+        {
+            bool folder = ext == "folder";
+            var probe = folder ? "folder" : "windock" + ext;
+            var attributes = folder ? 0x10u : 0x80u; // FILE_ATTRIBUTE_DIRECTORY / NORMAL
+            if (SHGetFileInfo(probe, attributes, out var info, (uint)Marshal.SizeOf<Info>(), 0x100 /*SHGFI_ICON*/ | 0x10 /*SHGFI_USEFILEATTRIBUTES*/) == IntPtr.Zero) return null;
+            return Convert(info.Icon);
+        }
+        catch { return null; }
+    }
+    [StructLayout(LayoutKind.Sequential, Pack = 8)]
+    struct QueryRbInfo { public uint Size; public long TotalBytes; public long ItemCount; }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern int SHQueryRecycleBin(string? rootPath, ref QueryRbInfo info);
+    static volatile bool recycleHasItems;
+    static long recycleNextProbe;
+    static int recycleProbe;
+    public static bool RecycleBinHasItems()
+    {
+        // SHQueryRecycleBin 会同步访问 Shell 命名空间，部分机器上可能长时间阻塞，放到后台线程探测。
+        if (Environment.TickCount64 >= recycleNextProbe && Interlocked.CompareExchange(ref recycleProbe, 1, 0) == 0)
+        {
+            recycleNextProbe = Environment.TickCount64 + 3000;
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    var info = new QueryRbInfo { Size = (uint)Marshal.SizeOf<QueryRbInfo>() };
+                    if (SHQueryRecycleBin(null, ref info) == 0) recycleHasItems = info.ItemCount > 0;
+                }
+                catch { }
+                finally { Interlocked.Exchange(ref recycleProbe, 0); }
+            }) { IsBackground = true, Name = "windock-recycle-probe" };
+            thread.Start();
+        }
+        return recycleHasItems;
+    }
     static ImageSource? Extract(string path,int index)
     {
         SHDefExtractIcon(Environment.ExpandEnvironmentVariables(path),index,0,out var large,out var small,128);

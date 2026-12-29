@@ -44,6 +44,19 @@ internal static class IconVisual
         for(int i=0;i<6;i++){var color=(Color)ColorConverter.ConvertFromString(colors[i]);var cell=new System.Windows.Controls.Border{Width=11,Height=11,CornerRadius=new CornerRadius(3),Background=new LinearGradientBrush(Color.FromRgb((byte)Math.Min(255,color.R+35),(byte)Math.Min(255,color.G+35),(byte)Math.Min(255,color.B+35)),color,90),BorderBrush=new SolidColorBrush(Color.FromArgb(90,255,255,255)),BorderThickness=new Thickness(.5)};System.Windows.Controls.Canvas.SetLeft(cell,12+i%3*15);System.Windows.Controls.Canvas.SetTop(cell,26+i/3*15);canvas.Children.Add(cell);}
         return Finish(canvas);
     }
+    public static FrameworkElement DesktopOrganize()
+    {
+        var canvas = new System.Windows.Controls.Canvas { Width = 24, Height = 24 };
+        string[] colors = ["#BFE6FF", "#FFE1A8", "#C8F0D0", "#E6D4FF"];
+        for (int i = 0; i < 4; i++)
+        {
+            var cell = new System.Windows.Controls.Border { Width = 10, Height = 10, CornerRadius = new CornerRadius(3), Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colors[i])) };
+            System.Windows.Controls.Canvas.SetLeft(cell, i % 2 * 14);
+            System.Windows.Controls.Canvas.SetTop(cell, i / 2 * 14);
+            canvas.Children.Add(cell);
+        }
+        return GlassTile(canvas, Color.FromRgb(92, 132, 205), 34);
+    }
     public static FrameworkElement Add()
     {
         var canvas=AppBase("#75D8FB","#2C6DDD");

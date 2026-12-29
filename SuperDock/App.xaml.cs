@@ -14,18 +14,26 @@ public partial class App : Application
         // Component test hosts load this application for its resources only.
         if(System.Reflection.Assembly.GetEntryAssembly()!=typeof(App).Assembly)return;
         ShutdownMode=ShutdownMode.OnExplicitShutdown;
+        var action=DeskTidy.ParseAction(e.Args);
         try{
-            instance=new SingleInstance();if(!instance.Acquire()){ActivityStore.Write("重复启动",message:"已通知正在运行的 windock 显示 Dock");instance.Dispose();instance=null;Shutdown();return;}
-            instance.Listen(()=>{if(!Dispatcher.HasShutdownStarted)Dispatcher.BeginInvoke(new Action(()=>coordinator?.Reveal()));});
+            instance=new SingleInstance();
+            if(!instance.Acquire()){
+                if(action!=null)DeskTidy.WritePendingAction(action);
+                ActivityStore.Write("重复启动",message:action!=null?"已通知正在运行的 windock 执行桌面整理":"已通知正在运行的 windock 显示 Dock");
+                instance.Signal();instance.Dispose();instance=null;Shutdown();return;
+            }
+            instance.Listen(()=>{var pending=DeskTidy.TakePendingAction();if(Dispatcher.HasShutdownStarted)return;Dispatcher.BeginInvoke(new Action(()=>{if(pending!=null)DeskPanels.RunAction(pending);else coordinator?.Reveal();}));});
             // Updates are manual-only: the dock starts immediately and never phones home on launch.
             var settings=SuperDock.MainWindow.ReadSettings();Theme.Apply(settings.ThemeMode);_=Task.Run(Branding.RefreshShortcuts);
+            DeskTidy.Register(settings.ShowDeskOrganize);DesktopIconHost.RecoverIfOrphaned();
             coordinator=new DockCoordinator(settings);MainWindow=coordinator.Primary;coordinator.Start();ActivityStore.Write("启动完成",message:$"windock {typeof(App).Assembly.GetName().Version!.ToString(3)} · {coordinator.Docks.Count} 个显示器");
+            if(action!=null)Dispatcher.BeginInvoke(new Action(()=>DeskPanels.RunAction(action)),DispatcherPriority.ApplicationIdle);
             // 更新流程（源始终是 GitHub Releases）：启动自动更新（可跳过）+ 运行中仅提醒。
             UpdatePrompt.BeginStartupCheck(coordinator.Primary,settings);
             UpdatePrompt.BeginRuntimeWatch(coordinator.Primary,settings);
         }catch(Exception ex){ActivityStore.Write("启动失败",message:ex.Message,error:ex);GlassDialog.Show("启动失败："+ex.Message,"windock");Shutdown(1);}
     }
-    protected override void OnExit(ExitEventArgs e){coordinator?.Dispose();instance?.Dispose();base.OnExit(e);}
+    protected override void OnExit(ExitEventArgs e){DeskPanels.RestoreIconsOnExit();coordinator?.Dispose();instance?.Dispose();base.OnExit(e);}
     public App()
     {
         ActivityStore.Write("程序启动",message:"windock 启动");

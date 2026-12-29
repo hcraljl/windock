@@ -15,8 +15,9 @@ internal sealed class SingleInstance : IDisposable
     public bool Acquire()
     {
         try{acquired=mutex.WaitOne(0);}catch(AbandonedMutexException){acquired=true;}
-        if(!acquired)wake.Set();return acquired;
+        return acquired;
     }
+    public void Signal()=>wake.Set();
     public void Listen(Action reveal)=>listener=ThreadPool.RegisterWaitForSingleObject(wake,(_,_)=>reveal(),null,Timeout.Infinite,false);
     public void Dispose(){listener?.Unregister(null);wake.Dispose();if(acquired){mutex.ReleaseMutex();acquired=false;}mutex.Dispose();}
 }

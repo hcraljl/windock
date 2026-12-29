@@ -55,6 +55,7 @@ public partial class MainWindow : Window
         public bool FileSearchHotkeyEnabled {get;set;}=true;
         public string FileSearchHotkey {get;set;}="Alt+Space";
         public bool ShowExitButton { get; set; } = true;
+        public bool ShowDeskOrganize { get; set; } = true;
         public bool ShowDirectionArrows { get; set; } = true;
         public List<string> DockOrder { get; set; } = [];
         public int WidgetIntervalSeconds { get; set; } = 15;
@@ -566,6 +567,7 @@ public partial class MainWindow : Window
         foreach(var group in settings.Groups){var groupButton=Make("▦",()=>GroupMenu(group));groupButton.Content=GroupIcons.Create(group);groupButton.ToolTip=group.Name+" · "+group.Entries.Count+" 个应用（停留展开）";groupButton.Tag="group:"+group.Name;var groupMenu=Menu();Item(groupMenu,"移除分组",()=>{settings.Groups.Remove(group);Save();Render();});groupButton.ContextMenu=groupMenu;AttachLongPress(groupButton);panel.Children.Add(groupButton);}
         var library=Make("",()=>ShowApplicationCenter());library.Content=IconVisual.Applications();library.ToolTip="应用中心 · 启动与添加应用";library.Tag="action:library";panel.Children.Add(library);
         if(settings.ShowFileSearch){var search=Make("",ShowFileSearch);search.Content=IconVisual.Search();search.ToolTip="文件搜索 · "+(settings.FileSearchHotkey=="Alt+Space"?"Alt+空格":"Ctrl+Alt+F");search.Tag="action:search";panel.Children.Add(search);}
+        if(settings.ShowDeskOrganize){var organize=Make("",()=>DeskPanels.Toggle());organize.Content=IconVisual.DesktopOrganize();organize.ToolTip="桌面整理 · 显示或收起桌面分组";organize.Tag="action:deskorganize";panel.Children.Add(organize);}
         panel.Children.Add(new WidgetCarousel(settings,CellSize){Tag="action:widgets"});
         if (settings.ShowDirectionArrows){var direction=DirectionControl();direction.Tag="action:position";panel.Children.Add(direction);}
         var preferences = Make("", OpenAppearance);
