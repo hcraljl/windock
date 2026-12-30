@@ -153,9 +153,18 @@ internal static class DeskPanels
         catch { }
     }
 
-    internal static void DismissForWindowSwitch(DeskBoxWindow win)
+    internal static void DismissForWindowSwitch(DeskBoxWindow win, IntPtr target)
     {
         if (!ReferenceEquals(box, win) || !win.IsVisible) return;
+        try
+        {
+            var boxHwnd = new System.Windows.Interop.WindowInteropHelper(win).Handle;
+            // 只有目标窗口和桌面分组在同一块屏幕上才会互相遮挡，跨屏跳转时保留桌面分组。
+            if (target != IntPtr.Zero && boxHwnd != IntPtr.Zero &&
+                MonitorFromWindow(boxHwnd, 2 /*MONITOR_DEFAULTTONEAREST*/) != MonitorFromWindow(target, 2))
+                return;
+        }
+        catch { }
         win.Hide();
         DesktopIconHost.KeepHidden();
     }
@@ -290,6 +299,7 @@ internal static class DeskPanels
     [StructLayout(LayoutKind.Sequential)] struct WPoint { public int X, Y; }
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(WPoint point);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int size=4);
 }
 
@@ -2761,7 +2771,7 @@ internal sealed class DeskBoxWindow : Window
                 var hwnd = DeskOrganizer.WindowHandleOf(item.FullPath);
                 if (!RunningWindows.Exists(hwnd)) return false;
                 RunningWindows.Activate(hwnd);
-                DeskPanels.DismissForWindowSwitch(this);
+                DeskPanels.DismissForWindowSwitch(this, hwnd);
                 ActivityStore.Write("桌面整理", name: item.Name, target: item.FullPath, message: "切换到已打开窗口");
                 return true;
             }
@@ -2771,7 +2781,7 @@ internal sealed class DeskBoxWindow : Window
             var windows = RunningWindows.Find(target);
             if (windows.Count == 0) return false;
             RunningWindows.Activate(windows[0].Handle);
-            DeskPanels.DismissForWindowSwitch(this);
+            DeskPanels.DismissForWindowSwitch(this, windows[0].Handle);
             ActivityStore.Write("桌面整理", name: item.Name, target: item.FullPath, message: "切换到已打开窗口");
             return true;
         }
