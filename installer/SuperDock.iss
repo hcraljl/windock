@@ -1,4 +1,4 @@
-#define AppVersion "1.10.5"
+#define AppVersion "1.10.6"
 [Setup]
 AppId={{FD5D931A-CEEA-4524-9F1A-ED650EB24EAB}
 AppName=windock

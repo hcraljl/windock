@@ -1,12 +1,14 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 namespace SuperDock;
 // 截图入口：F1 框选截图（可涂鸦标注、复制、保存、贴图），F3 把截图或剪贴板图片贴到桌面置顶显示。
 internal static class Screenshot
@@ -81,6 +83,8 @@ sealed class CaptureWindow : Window
         smartFrame=new Rectangle{Stroke=new SolidColorBrush(Color.FromRgb(111,207,255)),StrokeThickness=1.6,Fill=new SolidColorBrush(Color.FromArgb(26,255,255,255)),Visibility=Visibility.Hidden,IsHitTestVisible=false};
         smartLabel=new TextBlock{Foreground=Brushes.White,FontSize=12,FontWeight=FontWeights.SemiBold,Background=new SolidColorBrush(Color.FromArgb(220,34,37,41)),Padding=new Thickness(7,3,7,3),Visibility=Visibility.Hidden,IsHitTestVisible=false};
         chrome.Children.Add(smartFrame);chrome.Children.Add(smartLabel);
+        smartTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(85)};
+        smartTimer.Tick+=(_,_)=>{smartTimer!.Stop();StartSmartRefine();};
         root.Children.Add(frame);root.Children.Add(layer);root.Children.Add(chrome);
         layer.Visibility=Visibility.Hidden; // 完成框选前不响应标注
         layer.MosaicProvider=rect=>AnnotationLayer.Pixelate(screen,new Rect(rect.Left*dpiX,rect.Top*dpiY,rect.Width*dpiX,rect.Height*dpiY),layer.MosaicStrength);
@@ -156,6 +160,10 @@ sealed class CaptureWindow : Window
     bool adoptPending;Rect adoptCandidate;Point downPoint;
     Point? lastHover;Color? hoverColor;bool hexFormat=true;
     Rect? currentSmartRect;
+    DispatcherTimer? smartTimer;
+    uint smartToken;
+    bool smartRefining;
+    Point smartRefinePoint;Rect smartRefineWindow;IntPtr smartRefineHandle;
     readonly Canvas picker=new(){IsHitTestVisible=false,Visibility=Visibility.Hidden};
     Rectangle quadrantTl=null!,quadrantTr=null!,quadrantBl=null!,quadrantBr=null!;
     TextBlock coordText=null!,colorText=null!,copyHint=null!;
@@ -189,8 +197,26 @@ sealed class CaptureWindow : Window
     void HideHoverHelpers()
     {
         picker.Visibility=Visibility.Hidden;
+        HideSmart();
+        lastHover=null;
+    }
+    void HideSmart()
+    {
         smartFrame.Visibility=Visibility.Hidden;smartLabel.Visibility=Visibility.Hidden;
-        currentSmartRect=null;lastHover=null;
+        currentSmartRect=null;
+        smartToken++;
+        smartTimer?.Stop();
+        smartRefineHandle=IntPtr.Zero;
+    }
+    void ShowSmartRect(Rect rect)
+    {
+        var logical=new Rect((rect.Left-area.Left)/dpiX,(rect.Top-area.Top)/dpiY,rect.Width/dpiX,rect.Height/dpiY);
+        currentSmartRect=logical;
+        smartFrame.Visibility=Visibility.Visible;smartLabel.Visibility=Visibility.Visible;
+        Canvas.SetLeft(smartFrame,logical.Left);Canvas.SetTop(smartFrame,logical.Top);
+        smartFrame.Width=logical.Width;smartFrame.Height=logical.Height;
+        smartLabel.Text=$"{(int)(logical.Width*dpiX)} × {(int)(logical.Height*dpiY)}";
+        Canvas.SetLeft(smartLabel,logical.Left);Canvas.SetTop(smartLabel,Math.Max(0,logical.Top-26));
     }
     // 从冻结帧采样颜色：像素数组与虚拟屏物理坐标对齐（BGR32 自上而下）。
     Color SampleAt(double px,double py)
@@ -219,20 +245,38 @@ sealed class CaptureWindow : Window
     }
     void UpdateSmartRegion(Point p)
     {
-        if(selected||selecting){smartFrame.Visibility=Visibility.Hidden;smartLabel.Visibility=Visibility.Hidden;currentSmartRect=null;return;}
+        if(selected||selecting){HideSmart();return;}
         var phys=new Point(area.Left+p.X*dpiX,area.Top+p.Y*dpiY);
-        var candidate=FindWindowRectAt(phys);
-        if(candidate is { } rect&&rect.Width>=48&&rect.Height>=48)
+        var hit=FindWindowAt(phys);
+        if(hit is { } found&&found.Bounds.Width>=48&&found.Bounds.Height>=48)
         {
-            var logical=new Rect((rect.Left-area.Left)/dpiX,(rect.Top-area.Top)/dpiY,rect.Width/dpiX,rect.Height/dpiY);
-            currentSmartRect=logical;
-            smartFrame.Visibility=Visibility.Visible;smartLabel.Visibility=Visibility.Visible;
-            Canvas.SetLeft(smartFrame,logical.Left);Canvas.SetTop(smartFrame,logical.Top);
-            smartFrame.Width=logical.Width;smartFrame.Height=logical.Height;
-            smartLabel.Text=$"{(int)(logical.Width*dpiX)} × {(int)(logical.Height*dpiY)}";
-            Canvas.SetLeft(smartLabel,logical.Left);Canvas.SetTop(smartLabel,Math.Max(0,logical.Top-26));
+            ShowSmartRect(found.Bounds);
+            smartRefineHandle=found.Handle;smartRefinePoint=phys;smartRefineWindow=found.Bounds;
+            smartToken++;
+            smartTimer?.Stop();smartTimer?.Start();
         }
-        else{smartFrame.Visibility=Visibility.Hidden;smartLabel.Visibility=Visibility.Hidden;currentSmartRect=null;}
+        else HideSmart();
+    }
+    // 悬停稳定后，用 UI Automation 在光标命中的窗口里再找更精确的内容区域（列表项、卡片、图片、输入框等）；找不到了再退回整窗。
+    void StartSmartRefine()
+    {
+        if(smartRefining||smartRefineHandle==IntPtr.Zero||selected||selecting)return;
+        var token=smartToken;var point=smartRefinePoint;var window=smartRefineWindow;var handle=smartRefineHandle;
+        smartRefining=true;
+        _=Task.Run(()=>{
+            Rect? region=null;
+            try{region=FindElementRegionAt(handle,point,window);}catch{}
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(()=>{
+                    smartRefining=false;
+                    if(selected||selecting)return;
+                    if(token!=smartToken){smartTimer?.Stop();smartTimer?.Start();return;}
+                    if(region is { } r&&r.Width>=48&&r.Height>=48)ShowSmartRect(r);
+                }));
+            }
+            catch{}
+        });
     }
     // 单击采纳智能候选区域（松开时触发，未拖动）。
     void AdoptCandidate()
@@ -257,14 +301,16 @@ sealed class CaptureWindow : Window
     [DllImport("dwmapi.dll")]static extern int DwmGetWindowAttribute(IntPtr hWnd,int attribute,out Rect32 value,int size);
     [DllImport("user32.dll")]static extern bool GetWindowRect(IntPtr hWnd,out Rect32 value);
     [StructLayout(LayoutKind.Sequential)]struct Rect32{public int Left,Top,Right,Bottom;}
-    static Rect? FindWindowRectAt(Point point)
+    static (IntPtr Handle,Rect Bounds)? FindWindowAt(Point point)
     {
-        Rect? found=null;
+        (IntPtr Handle,Rect Bounds)? found=null;
         uint selfPid=(uint)Environment.ProcessId;
         EnumWindows((hWnd,_)=>{
             if(!IsWindowVisible(hWnd)||IsIconic(hWnd))return true;
             GetWindowThreadProcessId(hWnd,out var pid);if(pid==selfPid)return true; // 排除自身（覆盖层/提示窗）
-            if((GetWindowLong(hWnd,-20)&0x80)!=0)return true; // WS_EX_TOOLWINDOW：悬浮工具/提示窗
+            int ex=GetWindowLong(hWnd,-20);
+            if((ex&0x80)!=0)return true; // WS_EX_TOOLWINDOW：悬浮工具/提示窗
+            if((ex&0x80000)!=0&&(ex&0x20)!=0)return true; // 透明点击穿透的覆盖层（如系统浮层）会误判，跳过
             if(!GetWindowRect(hWnd,out var raw))return true;
             if(raw.Right-raw.Left<48||raw.Bottom-raw.Top<48)return true;
             if(point.X<raw.Left||point.X>=raw.Right||point.Y<raw.Top||point.Y>=raw.Bottom)return true;
@@ -272,10 +318,65 @@ sealed class CaptureWindow : Window
             var r=raw;
             if(DwmGetWindowAttribute(hWnd,9,out var frame,Marshal.SizeOf<Rect32>())==0&&frame.Right-frame.Left>0)r=frame; // DWMWA_EXTENDED_FRAME_BOUNDS：可见边界（去阴影）
             if(point.X<r.Left||point.X>=r.Right||point.Y<r.Top||point.Y>=r.Bottom)return true;
-            found=new Rect(r.Left,r.Top,r.Right-r.Left,r.Bottom-r.Top);
+            found=(hWnd,new Rect(r.Left,r.Top,r.Right-r.Left,r.Bottom-r.Top));
             return false; // Z序最靠前的命中窗口
         },IntPtr.Zero);
         return found;
+    }
+    // 在命中窗口内按 UIA 控件树逐层向下找光标所在的内容区域；找不到合适容器时返回 null，由调用方保留整窗候选。
+    static Rect? FindElementRegionAt(IntPtr hwnd,Point point,Rect windowRect)
+    {
+        try
+        {
+            var current=AutomationElement.FromHandle(hwnd);
+            if(current==null)return null;
+            var walker=TreeWalker.ControlViewWalker;
+            Rect? best=null;
+            for(var depth=0;depth<14;depth++)
+            {
+                AutomationElement? next=null;
+                AutomationElement? child=null;
+                try{child=walker.GetFirstChild(current);}catch{child=null;}
+                var scanned=0;
+                while(child!=null&&scanned++<300)
+                {
+                    try
+                    {
+                        if(!child.Current.IsOffscreen)
+                        {
+                            var b=child.Current.BoundingRectangle;
+                            if(!b.IsEmpty&&b.Width>0&&b.Height>0&&point.X>=b.Left&&point.X<b.Right&&point.Y>=b.Top&&point.Y<b.Bottom)next=child;
+                        }
+                    }
+                    catch{}
+                    try{child=walker.GetNextSibling(child);}catch{child=null;}
+                }
+                if(next==null)break;
+                current=next;
+                try
+                {
+                    var r=Rect.Intersect(current.Current.BoundingRectangle,windowRect);
+                    if(AcceptSmartElement(current,r,windowRect))best=r;
+                }
+                catch{}
+            }
+            return best;
+        }
+        catch{return null;}
+    }
+    static bool AcceptSmartElement(AutomationElement element,Rect rect,Rect window)
+    {
+        if(rect.IsEmpty||rect.Width<40||rect.Height<40)return false;
+        if(window.Width<=0||window.Height<=0)return false;
+        var ratio=(rect.Width*rect.Height)/(window.Width*window.Height);
+        if(ratio<0.004||ratio>0.88)return false;
+        try
+        {
+            var type=element.Current.ControlType;
+            if(type==ControlType.Window||type==ControlType.TitleBar||type==ControlType.ScrollBar||type==ControlType.MenuBar||type==ControlType.Separator||type==ControlType.Thumb||type==ControlType.Header||type==ControlType.HeaderItem)return false;
+        }
+        catch{return false;}
+        return true;
     }
     bool moving;Point moveStart;Rect moveRect;
     void StartMove(Point point)
