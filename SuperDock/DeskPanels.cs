@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using IOPath = System.IO.Path;
 using SuperDock.Search;
@@ -102,13 +103,15 @@ internal static class DeskPanels
     static void ToggleByWinD()
     {
         // Win+D 作为桌面分组的显隐开关：只切换盒子可见性，不取消分组，也不还原桌面图标。
+        // 盒子虽然 IsVisible，但被刚激活的窗口盖住时，按可见处理为“未显示”，再次 Win+D 拉到最前。
         if (box is not { } win)
         {
             Show();
+            if (box is { } shown) BringToFront(shown);
             ActivityStore.Write("桌面整理", message: "Win+D 已显示桌面分组");
             return;
         }
-        if (win.IsVisible)
+        if (IsBoxShowing(win))
         {
             win.Hide();
             DesktopIconHost.KeepHidden();
@@ -117,10 +120,44 @@ internal static class DeskPanels
         }
         if (win.WindowState == WindowState.Minimized) win.WindowState = WindowState.Normal;
         win.Show();
-        SinkToDesktop(win);
+        BringToFront(win);
         DesktopIconHost.KeepHidden();
         StartIconGuard();
         ActivityStore.Write("桌面整理", message: "Win+D 已显示桌面分组");
+    }
+
+    static bool IsBoxShowing(DeskBoxWindow win)
+    {
+        if (!win.IsVisible) return false;
+        try
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(win).Handle;
+            if (hwnd == IntPtr.Zero) return true;
+            var center = win.PointToScreen(new Point(win.ActualWidth / 2, win.ActualHeight / 2));
+            var hit = WindowFromPoint(new WPoint { X = (int)Math.Round(center.X), Y = (int)Math.Round(center.Y) });
+            if (hit == IntPtr.Zero) return false;
+            return hit == hwnd || GetAncestor(hit, 2) == hwnd;
+        }
+        catch { return true; }
+    }
+
+    static void BringToFront(DeskBoxWindow win)
+    {
+        try
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(win).Handle;
+            if (hwnd != IntPtr.Zero)
+                SetWindowPos(hwnd, IntPtr.Zero /*HWND_TOP*/, 0, 0, 0, 0, 0x0001 /*NOSIZE*/ | 0x0002 /*NOMOVE*/ | 0x0010 /*NOACTIVATE*/);
+            win.Activate();
+        }
+        catch { }
+    }
+
+    internal static void DismissForWindowSwitch(DeskBoxWindow win)
+    {
+        if (!ReferenceEquals(box, win) || !win.IsVisible) return;
+        win.Hide();
+        DesktopIconHost.KeepHidden();
     }
 
     static bool IsCloaked(Window win)
@@ -250,6 +287,9 @@ internal static class DeskPanels
 
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+    [StructLayout(LayoutKind.Sequential)] struct WPoint { public int X, Y; }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(WPoint point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int size=4);
 }
 
@@ -338,6 +378,9 @@ internal sealed class DeskBoxWindow : Window
     readonly Dictionary<string, Border> tileByPath = new(StringComparer.OrdinalIgnoreCase);
     readonly List<(FrameworkElement Host, IntPtr Source)> windowPreviewHosts = [];
     readonly Dictionary<IntPtr, IntPtr> dwmThumbnails = new();
+    readonly Dictionary<IntPtr, (Image Snapshot, Image Fallback)> windowPreviewSlots = new();
+    readonly Dictionary<IntPtr, BitmapSource> windowSnapshots = new();
+    readonly HashSet<IntPtr> pendingSnapshotCaptures = new();
     string? anchorPath;
     string? collapseOnUpPath;
     string? hoverPath;
@@ -1918,6 +1961,7 @@ internal sealed class DeskBoxWindow : Window
             if (element is Border tile && tile.Tag is string path) tileByPath[path] = tile;
         }
         RefreshSelectionVisuals();
+        EnsureMinimizedSnapshots();
     }
 
     List<DeskOrganizer.DesktopItem> SelectedItems()
@@ -2116,6 +2160,12 @@ internal sealed class DeskBoxWindow : Window
         };
         RenderOptions.SetBitmapScalingMode(fallback, BitmapScalingMode.HighQuality);
         LoadWindowIconAsync(fallback, item);
+        var snapshot = new Image
+        {
+            Stretch = Stretch.UniformToFill,
+            Visibility = Visibility.Collapsed,
+        };
+        RenderOptions.SetBitmapScalingMode(snapshot, BitmapScalingMode.LowQuality);
         var previewHost = new Grid
         {
             Width = cardWidth,
@@ -2123,6 +2173,7 @@ internal sealed class DeskBoxWindow : Window
             ClipToBounds = true,
             Background = new SolidColorBrush(Color.FromArgb(100, 0, 0, 0)),
         };
+        previewHost.Children.Add(snapshot);
         previewHost.Children.Add(fallback);
         var title = new TextBlock
         {
@@ -2148,7 +2199,10 @@ internal sealed class DeskBoxWindow : Window
         WireTile(card, card, item);
         card.MouseEnter += (_, _) => SetTileHover(card, item, true);
         card.MouseLeave += (_, _) => SetTileHover(card, item, false);
-        windowPreviewHosts.Add((previewHost, DeskOrganizer.WindowHandleOf(item.FullPath)));
+        var sourceHandle = DeskOrganizer.WindowHandleOf(item.FullPath);
+        windowPreviewHosts.Add((previewHost, sourceHandle));
+        windowPreviewSlots[sourceHandle] = (snapshot, fallback);
+        ApplyCachedSnapshot(snapshot, fallback, sourceHandle);
         return card;
     }
 
@@ -2187,6 +2241,7 @@ internal sealed class DeskBoxWindow : Window
         }
         dwmThumbnails.Clear();
         windowPreviewHosts.Clear();
+        windowPreviewSlots.Clear();
     }
 
     void UpdateWindowThumbnails()
@@ -2231,6 +2286,144 @@ internal sealed class DeskBoxWindow : Window
             try { DwmUpdateThumbnailProperties(thumb, ref properties); } catch { }
         }
     }
+
+    void ApplyCachedSnapshot(Image snapshot, Image fallback, IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !windowSnapshots.TryGetValue(hwnd, out var cached)) return;
+        snapshot.Source = cached;
+        snapshot.Visibility = Visibility.Visible;
+        fallback.Visibility = Visibility.Collapsed;
+    }
+
+    void EnsureMinimizedSnapshots()
+    {
+        foreach (var (hwnd, slot) in windowPreviewSlots)
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsIconic(hwnd)) continue;
+            if (windowSnapshots.ContainsKey(hwnd))
+            {
+                ApplyCachedSnapshot(slot.Snapshot, slot.Fallback, hwnd);
+                continue;
+            }
+            if (!pendingSnapshotCaptures.Add(hwnd)) continue;
+            _ = CaptureMinimizedSnapshotAsync(hwnd);
+        }
+    }
+
+    // 最小化窗口的 DWM 缩略图拿不到画面，这里在 cloak 保护下临时恢复一次窗口给 PrintWindow 截真图，
+    // 随后立刻最小化回原位，用户看不到窗口被还原。
+    async Task CaptureMinimizedSnapshotAsync(IntPtr hwnd)
+    {
+        try
+        {
+            if (!IsWindow(hwnd) || !IsIconic(hwnd)) return;
+            var placement = new WindowPlacement { length = Marshal.SizeOf<WindowPlacement>() };
+            if (!GetWindowPlacement(hwnd, ref placement)) return;
+            var cloaked = 1;
+            DwmSetWindowAttribute(hwnd, 13, ref cloaked, sizeof(int));
+            ShowWindow(hwnd, 4);
+            await Task.Delay(320);
+            var bitmap = CaptureWindowBitmap(hwnd, 480, 300);
+            ShowWindow(hwnd, 6);
+            cloaked = 0;
+            DwmSetWindowAttribute(hwnd, 13, ref cloaked, sizeof(int));
+            SetWindowPlacement(hwnd, ref placement);
+            if (bitmap is null || !IsLoaded) return;
+            windowSnapshots[hwnd] = bitmap;
+            foreach (var (handle, slot) in windowPreviewSlots)
+            {
+                if (handle == hwnd) ApplyCachedSnapshot(slot.Snapshot, slot.Fallback, hwnd);
+            }
+        }
+        catch { }
+        finally { pendingSnapshotCaptures.Remove(hwnd); }
+    }
+
+    static BitmapSource? CaptureWindowBitmap(IntPtr hwnd, int width, int height)
+    {
+        var screenDc = GetDC(IntPtr.Zero);
+        if (screenDc == IntPtr.Zero) return null;
+        var memDc = CreateCompatibleDC(screenDc);
+        if (memDc == IntPtr.Zero) { ReleaseDC(IntPtr.Zero, screenDc); return null; }
+        var info = new BitmapInfo
+        {
+            bmiHeader = new BitmapInfoHeader
+            {
+                biSize = Marshal.SizeOf<BitmapInfoHeader>(),
+                biWidth = width,
+                biHeight = -height,
+                biPlanes = 1,
+                biBitCount = 32,
+            },
+        };
+        var dib = CreateDIBSection(memDc, ref info, 0, out var bits, IntPtr.Zero, 0);
+        if (dib == IntPtr.Zero || bits == IntPtr.Zero) { DeleteDC(memDc); ReleaseDC(IntPtr.Zero, screenDc); return null; }
+        var previous = SelectObject(memDc, dib);
+        BitmapSource? result = null;
+        try
+        {
+            if (PrintWindow(hwnd, memDc, 2))
+            {
+                var pixels = new byte[width * height * 4];
+                Marshal.Copy(bits, pixels, 0, pixels.Length);
+                var lit = 0;
+                var total = 0;
+                for (var i = 0; i + 3 < pixels.Length; i += 4 * 37)
+                {
+                    total++;
+                    if (pixels[i] + pixels[i + 1] + pixels[i + 2] > 24) lit++;
+                }
+                if (lit > total / 50)
+                {
+                    var source = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgr32, null, pixels, width * 4);
+                    source.Freeze();
+                    result = source;
+                }
+            }
+        }
+        catch { result = null; }
+        finally
+        {
+            SelectObject(memDc, previous);
+            DeleteObject(dib);
+            DeleteDC(memDc);
+            ReleaseDC(IntPtr.Zero, screenDc);
+        }
+        return result;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct WinPoint { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct WindowPlacement
+    {
+        public int length, flags, showCmd;
+        public WinPoint minPosition, maxPosition;
+        public ThumbRect normalPosition;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct BitmapInfoHeader
+    {
+        public int biSize, biWidth, biHeight;
+        public short biPlanes, biBitCount;
+        public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct BitmapInfo
+    {
+        public BitmapInfoHeader bmiHeader;
+        public int bmiColors;
+    }
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr hwnd, ref WindowPlacement placement);
+    [DllImport("user32.dll")] static extern bool SetWindowPlacement(IntPtr hwnd, ref WindowPlacement placement);
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BitmapInfo info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
 
     FrameworkElement BuildIconCell(DeskOrganizer.DesktopItem item)
     {
@@ -2568,6 +2761,7 @@ internal sealed class DeskBoxWindow : Window
                 var hwnd = DeskOrganizer.WindowHandleOf(item.FullPath);
                 if (!RunningWindows.Exists(hwnd)) return false;
                 RunningWindows.Activate(hwnd);
+                DeskPanels.DismissForWindowSwitch(this);
                 ActivityStore.Write("桌面整理", name: item.Name, target: item.FullPath, message: "切换到已打开窗口");
                 return true;
             }
@@ -2577,6 +2771,7 @@ internal sealed class DeskBoxWindow : Window
             var windows = RunningWindows.Find(target);
             if (windows.Count == 0) return false;
             RunningWindows.Activate(windows[0].Handle);
+            DeskPanels.DismissForWindowSwitch(this);
             ActivityStore.Write("桌面整理", name: item.Name, target: item.FullPath, message: "切换到已打开窗口");
             return true;
         }
