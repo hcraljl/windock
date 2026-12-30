@@ -377,6 +377,9 @@ internal sealed class DeskBoxWindow : Window
         ShowInTaskbar = false;
         Topmost = false;
         ShowActivated = false;
+        AllowDrop = true;
+        DragOver += OnWorkspaceDragOver;
+        Drop += OnWorkspaceDrop;
         FontFamily = new FontFamily("Microsoft YaHei UI");
         Foreground = Theme.Text;
         UseLayoutRounding = true;
@@ -537,8 +540,9 @@ internal sealed class DeskBoxWindow : Window
 
     // 自动刷新：监听用户/公共桌面目录的增删改名，并轮询回收站是否非空；检测到变化后防抖重扫，无需右键“重新扫描”。
     readonly List<FileSystemWatcher> desktopWatchers = new();
-    DispatcherTimer? fileRefreshTimer, recycleTimer;
+    DispatcherTimer? fileRefreshTimer, recycleTimer, workspaceTimer;
     bool recycleHasItems, autoRefreshActive;
+    string workspaceSignature = "";
 
     void StartAutoRefresh()
     {
@@ -575,6 +579,33 @@ internal sealed class DeskBoxWindow : Window
             QueueAutoRescan();
         };
         recycleTimer.Start();
+        DeskOrganizer.EnsureWorkspaceDirectory();
+        try
+        {
+            var watcher = new FileSystemWatcher(DeskOrganizer.WorkspaceDirectory)
+            {
+                IncludeSubdirectories = false,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName,
+            };
+            watcher.Created += (_, _) => QueueAutoRescan();
+            watcher.Deleted += (_, _) => QueueAutoRescan();
+            watcher.Renamed += (_, _) => QueueAutoRescan();
+            watcher.Error += (_, _) => QueueAutoRescan(700);
+            watcher.EnableRaisingEvents = true;
+            desktopWatchers.Add(watcher);
+        }
+        catch { /* 工作区目录监视失败不影响手动刷新 */ }
+        workspaceSignature = DeskOrganizer.WorkspaceWindowsSignature();
+        workspaceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+        workspaceTimer.Tick += (_, _) =>
+        {
+            if (!autoRefreshActive || !IsLoaded || dragging || dragCandidate || marqueeActive || renameBox != null) return;
+            var signature = DeskOrganizer.WorkspaceWindowsSignature();
+            if (string.Equals(signature, workspaceSignature, StringComparison.Ordinal)) return;
+            workspaceSignature = signature;
+            Rescan();
+        };
+        workspaceTimer.Start();
     }
 
     void StopAutoRefresh()
@@ -584,6 +615,7 @@ internal sealed class DeskBoxWindow : Window
         desktopWatchers.Clear();
         fileRefreshTimer?.Stop(); fileRefreshTimer = null;
         recycleTimer?.Stop(); recycleTimer = null;
+        workspaceTimer?.Stop(); workspaceTimer = null;
     }
 
     void QueueAutoRescan(int delayMs = 350)
@@ -1789,11 +1821,10 @@ internal sealed class DeskBoxWindow : Window
     void BuildTabs()
     {
         tabsPanel.Children.Clear();
-        // 不需要“全部”，只展示非空分类；标签不带数字
-        var categories = DeskOrganizer.AllCategories.Select(DeskOrganizer.CategoryName)
-            .Where(name => items.Any(i => DeskOrganizer.CategoryName(i.Cat) == name))
-            .ToList();
-        if (categories.Count == 0) categories.Add("全部");
+        // 工作区始终显示；其余只展示非空分类；标签不带数字
+        var categories = new List<string> { "工作区" };
+        categories.AddRange(DeskOrganizer.AllCategories.Select(DeskOrganizer.CategoryName)
+            .Where(name => items.Any(i => DeskOrganizer.CategoryName(i.Cat) == name)));
         if (activeTab == "全部" || !categories.Contains(activeTab)) activeTab = categories[0];
         foreach (var tab in categories)
         {
@@ -1866,7 +1897,7 @@ internal sealed class DeskBoxWindow : Window
         {
             ActiveGrid.Children.Add(new TextBlock
             {
-                Text = searchQuery.Length > 0 ? $"没有找到“{searchQuery}”相关的项目" : "这里还没有内容",
+                Text = searchQuery.Length > 0 ? $"没有找到“{searchQuery}”相关的项目" : activeTab == "工作区" ? "工作区为空 · 把文件或文件夹拖到这里" : "这里还没有内容",
                 FontSize = 11.5,
                 Foreground = new SolidColorBrush(Color.FromArgb(150, 255, 255, 255)),
                 Margin = new Thickness(18, 26, 0, 0),
@@ -1943,7 +1974,7 @@ internal sealed class DeskBoxWindow : Window
         var modified = DateTime.MinValue;
         try
         {
-            if (!item.FullPath.StartsWith("::"))
+            if (!item.FullPath.StartsWith("::") && !DeskOrganizer.IsWindowPath(item.FullPath))
             {
                 if (item.IsDirectory)
                 {
@@ -2025,12 +2056,39 @@ internal sealed class DeskBoxWindow : Window
         catch { /* 顺序保存失败不影响拖拽 */ }
     }
 
+    void OnWorkspaceDragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = activeTab == "工作区" && e.Data.GetDataPresent(DataFormats.FileDrop)
+            ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    void OnWorkspaceDrop(object sender, DragEventArgs e)
+    {
+        if (activeTab != "工作区") return;
+        if (e.Data.GetData(DataFormats.FileDrop) is string[] paths && paths.Length > 0)
+        {
+            DeskOrganizer.ImportIntoWorkspace(paths);
+            selectedPaths.Clear();
+            anchorPath = null;
+            Rescan();
+            ActivityStore.Write("桌面整理", message: $"已加入工作区：{paths.Length} 项");
+        }
+        e.Handled = true;
+    }
+
     async void LoadIconAsync(Image image, DeskOrganizer.DesktopItem item, int pixelSize)
     {
         image.Source = ShellIcons.ForExtension(item.IsDirectory ? "folder" : IOPath.GetExtension(item.FullPath));
         try
         {
             ImageSource? source = null;
+            if (DeskOrganizer.IsWindowPath(item.FullPath))
+            {
+                if (!string.IsNullOrWhiteSpace(item.Target)) source = await ShellIcons.LoadAsync(item.Target);
+                if (source != null) image.Source = source;
+                return;
+            }
             if (pixelSize > 32 && ShellThumb.CanThumbnail(item.FullPath) && !item.IsDirectory)
                 source = await Task.Run(() => ShellThumb.Get(item.FullPath, pixelSize));
             source ??= await ShellIcons.LoadAsync(item.FullPath);
@@ -2198,6 +2256,39 @@ internal sealed class DeskBoxWindow : Window
 
     void ShowItemMenu(DeskOrganizer.DesktopItem item, FrameworkElement source, MouseButtonEventArgs e)
     {
+        if (DeskOrganizer.IsWindowPath(item.FullPath))
+        {
+            var windowMenu = new ContextMenu();
+            AddMenu(windowMenu, "切换到窗口", () => Launch(item));
+            windowMenu.IsOpen = true;
+            return;
+        }
+        if (DeskOrganizer.IsZipArchive(item.FullPath))
+        {
+            var zipMenu = new ContextMenu();
+            AddMenu(zipMenu, "解压到同名文件夹", () =>
+            {
+                var (ok, result) = DeskOrganizer.ExtractZipToFolder(item.FullPath);
+                if (ok)
+                {
+                    selectedPaths.Clear();
+                    selectedPaths.Add(result);
+                    anchorPath = result;
+                    Rescan();
+                }
+                else
+                {
+                    GlassDialog.Show("解压失败：" + result, "桌面整理");
+                }
+            });
+            AddMenu(zipMenu, "打开（Enter）", () => Launch(item));
+            AddMenu(zipMenu, "打开所在位置", () => Reveal(item));
+            AddMenu(zipMenu, "复制路径（Ctrl+C）", CopySelectedPaths);
+            AddMenu(zipMenu, "移入回收站（Delete）", DeleteSelected);
+            AddMenu(zipMenu, "重新扫描（F5）", Rescan);
+            zipMenu.IsOpen = true;
+            return;
+        }
         var selected = SelectedItems().Where(i => selectedPaths.Contains(i.FullPath)).ToList();
         if (selected.Count > 1)
         {
@@ -2241,6 +2332,8 @@ internal sealed class DeskBoxWindow : Window
 
     static string TypeText(DeskOrganizer.DesktopItem item)
     {
+        if (DeskOrganizer.IsWindowPath(item.FullPath))
+            return string.IsNullOrWhiteSpace(item.Target) ? "已打开窗口" : "已打开窗口 · " + IOPath.GetFileNameWithoutExtension(item.Target);
         if (item.IsDirectory) return "文件夹";
         var ext = IOPath.GetExtension(item.Name).TrimStart('.').ToUpperInvariant();
         var category = DeskOrganizer.CategoryName(item.Cat);
@@ -2334,6 +2427,14 @@ internal sealed class DeskBoxWindow : Window
     {
         try
         {
+            if (DeskOrganizer.IsWindowPath(item.FullPath))
+            {
+                var hwnd = DeskOrganizer.WindowHandleOf(item.FullPath);
+                if (!RunningWindows.Exists(hwnd)) return false;
+                RunningWindows.Activate(hwnd);
+                ActivityStore.Write("桌面整理", name: item.Name, target: item.FullPath, message: "切换到已打开窗口");
+                return true;
+            }
             if (item.FullPath.StartsWith("::")) return false;
             var target = RunningWindows.WindowTarget(item.FullPath);
             if (!IOPath.GetExtension(target).Equals(".exe", StringComparison.OrdinalIgnoreCase)) return false;
@@ -2359,6 +2460,11 @@ internal sealed class DeskBoxWindow : Window
     {
         try
         {
+            if (DeskOrganizer.IsWindowPath(item.FullPath))
+            {
+                var hwnd = DeskOrganizer.WindowHandleOf(item.FullPath);
+                if (RunningWindows.Exists(hwnd)) { RunningWindows.Activate(hwnd); return; }
+            }
             if (item.FullPath.StartsWith("::"))
                 Process.Start(new ProcessStartInfo("explorer.exe", $"\"{item.FullPath}\""));
             else
@@ -2373,6 +2479,7 @@ internal sealed class DeskBoxWindow : Window
 
     static void Reveal(DeskOrganizer.DesktopItem item)
     {
+        if (DeskOrganizer.IsWindowPath(item.FullPath)) return;
         try
         {
             if (item.IsDirectory) Process.Start(new ProcessStartInfo("explorer.exe", $"\"{item.FullPath}\""));

@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 namespace SuperDock;
 internal record AppWindow(IntPtr Handle, string Title);
+internal record OpenWindow(IntPtr Handle, string Title, string ProcessPath, string ProcessName);
 internal record RunningApp(string Name, string Path);
 internal enum AppState { Stopped, Foreground, Background, Minimized, BackgroundProcess }
 internal static class RunningWindows
@@ -124,6 +125,32 @@ internal static class RunningWindows
         }, IntPtr.Zero);
         return apps.Values.OrderBy(app => app.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
     }
+
+    public static List<OpenWindow> ListWindows()
+    {
+        var windows = new List<OpenWindow>();
+        EnumWindows((hwnd, _) =>
+        {
+            if (!IsAppWindow(hwnd)) return true;
+            if (DwmGetWindowAttribute(hwnd, 14, out int cloaked, 4) == 0 && cloaked != 0) return true;
+            var title = new StringBuilder(512); GetWindowText(hwnd, title, title.Capacity);
+            if (title.Length == 0) return true;
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == Environment.ProcessId) return true;
+            try
+            {
+                using var process = Process.GetProcessById((int)pid);
+                var name = process.ProcessName;
+                if (name.Equals("explorer", StringComparison.OrdinalIgnoreCase) && title.ToString() == "Program Manager") return true;
+                var path = string.Empty;
+                try { path = process.MainModule?.FileName ?? string.Empty; } catch { }
+                windows.Add(new OpenWindow(hwnd, title.ToString().Trim(), path, name));
+            }
+            catch (Exception ex) when (ex is ArgumentException or System.ComponentModel.Win32Exception or InvalidOperationException) { }
+            return true;
+        }, IntPtr.Zero);
+        return windows;
+    }
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
     internal static string WindowTarget(string target)
     {
@@ -175,6 +202,7 @@ internal static class RunningWindows
         }, IntPtr.Zero);
         return result;
     }
+    public static bool Exists(IntPtr hwnd) => hwnd != IntPtr.Zero && IsWindow(hwnd);
     public static void Activate(IntPtr hwnd) { if (IsIconic(hwnd)) ShowWindow(hwnd, 9); else ShowWindow(hwnd, 5); SetForegroundWindow(hwnd); }
     public static void Maximize(IntPtr hwnd) { ShowWindow(hwnd, 3); SetForegroundWindow(hwnd); }
     public static void Minimize(IntPtr hwnd) => ShowWindow(hwnd, 6);

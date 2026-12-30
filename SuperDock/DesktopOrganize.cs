@@ -1,4 +1,5 @@
 using System.IO;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -11,9 +12,9 @@ namespace SuperDock;
 /// </summary>
 internal static class DeskOrganizer
 {
-    public enum Category { Shortcut, Folder, Document, Image, Music, Video, Archive, Other }
+    public enum Category { Shortcut, Folder, Document, Image, Music, Video, Archive, Other, Workspace }
 
-    public sealed record DesktopItem(string FullPath, string Name, Category Cat, bool IsDirectory);
+    public sealed record DesktopItem(string FullPath, string Name, Category Cat, bool IsDirectory, string? Target = null);
 
     static readonly string ManifestFile = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -36,6 +37,7 @@ internal static class DeskOrganizer
         Category.Music => "音乐",
         Category.Video => "视频",
         Category.Archive => "压缩包",
+        Category.Workspace => "工作区",
         _ => "其它",
     };
 
@@ -63,12 +65,116 @@ internal static class DeskOrganizer
         }
         AppendShellSpecialItems(items);
         // 同名项（用户桌面与公共桌面重名）只保留一份
-        return items
+        var result = items
             .GroupBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
             .Select(g => g.First())
             .OrderBy(i => i.Cat)
             .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
+        AppendWorkspaceItems(result);
+        return result;
+    }
+
+    public static string WorkspaceDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SuperDock", "Workspace");
+
+    public static void EnsureWorkspaceDirectory()
+    {
+        try { Directory.CreateDirectory(WorkspaceDirectory); } catch { }
+    }
+
+    public static bool IsWindowPath(string path) => path.StartsWith("window:", StringComparison.Ordinal);
+
+    public static IntPtr WindowHandleOf(string path)
+    {
+        if (!IsWindowPath(path)) return IntPtr.Zero;
+        return long.TryParse(path[7..], out var value) ? new IntPtr(value) : IntPtr.Zero;
+    }
+
+    static void AppendWorkspaceItems(List<DesktopItem> items)
+    {
+        try
+        {
+            var workspace = WorkspaceDirectory;
+            if (Directory.Exists(workspace))
+            {
+                foreach (var entry in Directory.EnumerateFileSystemEntries(workspace))
+                {
+                    var name = Path.GetFileName(entry);
+                    if (name is "desktop.ini" or "Desktop.ini") continue;
+                    var isDirectory = Directory.Exists(entry);
+                    items.Add(new DesktopItem(entry, name, Category.Workspace, isDirectory));
+                }
+            }
+        }
+        catch { /* 工作区目录异常不影响桌面扫描 */ }
+        try
+        {
+            foreach (var window in RunningWindows.ListWindows())
+            {
+                if (string.IsNullOrWhiteSpace(window.Title)) continue;
+                items.Add(new DesktopItem($"window:{window.Handle.ToInt64()}", window.Title, Category.Workspace, false, window.ProcessPath));
+            }
+        }
+        catch { /* 打开窗口枚举失败不影响桌面扫描 */ }
+    }
+
+    public static string WorkspaceWindowsSignature()
+    {
+        try
+        {
+            return string.Join("|", RunningWindows.ListWindows().Select(w => $"{w.Handle.ToInt64()}:{w.Title}"));
+        }
+        catch { return string.Empty; }
+    }
+
+    public static void ImportIntoWorkspace(IEnumerable<string> paths)
+    {
+        EnsureWorkspaceDirectory();
+        var workspace = Path.GetFullPath(WorkspaceDirectory);
+        var desktop = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.Desktop));
+        var publicDesktop = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory));
+        foreach (var source in paths)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(source)) continue;
+                var full = Path.GetFullPath(source);
+                if (full.StartsWith(workspace + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(full, workspace, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!File.Exists(full) && !Directory.Exists(full)) continue;
+                var isDirectory = Directory.Exists(full);
+                var target = UniqueTarget(Path.Combine(workspace, Path.GetFileName(full)), isDirectory);
+                var fromDesktop = full.StartsWith(desktop + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                    || full.StartsWith(publicDesktop + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                if (fromDesktop)
+                {
+                    if (isDirectory) Directory.Move(full, target); else File.Move(full, target);
+                }
+                else if (isDirectory)
+                {
+                    CopyDirectory(full, target);
+                }
+                else
+                {
+                    File.Copy(full, target, overwrite: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                ActivityStore.Write("移入工作区失败", message: $"{source}: {ex.Message}", error: ex);
+            }
+        }
+    }
+
+    static void CopyDirectory(string sourceDir, string targetDir)
+    {
+        Directory.CreateDirectory(targetDir);
+        foreach (var file in Directory.EnumerateFiles(sourceDir))
+            File.Copy(file, Path.Combine(targetDir, Path.GetFileName(file)), overwrite: false);
+        foreach (var directory in Directory.EnumerateDirectories(sourceDir))
+            CopyDirectory(directory, Path.Combine(targetDir, Path.GetFileName(directory)));
     }
 
     /// <summary>
@@ -272,6 +378,36 @@ internal static class DeskOrganizer
             try { File.Delete(ManifestFile); } catch { }
         }
         return (restored, failed);
+    }
+
+    public static bool IsZipArchive(string path) =>
+        Path.GetExtension(path).Equals(".zip", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>把 zip 解压到与压缩包同名的文件夹；不会把内容散落到当前目录。</summary>
+    public static (bool Ok, string Result) ExtractZipToFolder(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return (false, "压缩包不存在");
+            var dir = Path.GetDirectoryName(path);
+            if (string.IsNullOrEmpty(dir)) return (false, "无法确定解压位置");
+            var target = UniqueTarget(Path.Combine(dir, Path.GetFileNameWithoutExtension(path)), isDirectory: true);
+            Directory.CreateDirectory(target);
+            try
+            {
+                ZipFile.ExtractToDirectory(path, target);
+                return (true, target);
+            }
+            catch
+            {
+                try { if (Directory.Exists(target) && !Directory.EnumerateFileSystemEntries(target).Any()) Directory.Delete(target); } catch { }
+                throw;
+            }
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
     }
 
     public static bool HasManifest => File.Exists(ManifestFile);
