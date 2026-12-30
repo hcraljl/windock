@@ -352,6 +352,7 @@ internal sealed class DeskBoxWindow : Window
     bool locked;
     bool collapsed;
     bool boundsRestored;
+    bool manualSize;
     double expandedHeight;
     Button viewButton = null!;
     Button sortButton = null!;
@@ -388,7 +389,7 @@ internal sealed class DeskBoxWindow : Window
     readonly Dictionary<string, Border> tileByPath = new(StringComparer.OrdinalIgnoreCase);
     readonly List<(FrameworkElement Host, IntPtr Source)> windowPreviewHosts = [];
     readonly Dictionary<IntPtr, IntPtr> dwmThumbnails = new();
-    readonly Dictionary<IntPtr, (Image Snapshot, Image Fallback)> windowPreviewSlots = new();
+    readonly Dictionary<IntPtr, Image> windowPreviewSlots = new();
     readonly Dictionary<IntPtr, BitmapSource> windowSnapshots = new();
     readonly HashSet<IntPtr> pendingSnapshotCaptures = new();
     string? anchorPath;
@@ -1518,7 +1519,7 @@ internal sealed class DeskBoxWindow : Window
         }
         else { listMode = false; scaleIndex = 2; }
         UpdateViewButton();
-        if (adjustHeight) ResizeForCurrentView();
+        if (adjustHeight && !manualSize) ResizeForCurrentView();
     }
 
     void ResizeForCurrentView()
@@ -1529,6 +1530,28 @@ internal sealed class DeskBoxWindow : Window
         var minHeight = HeaderH + 2 * CellH + Pad * 2;
         expandedHeight = Math.Min(target, Math.Max(minHeight, area.Height - 60));
         Height = expandedHeight;
+    }
+
+    void QueueWorkspaceAutoFit()
+    {
+        if (manualSize || collapsed || activeTab != "工作区") return;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(FitHeightToContent));
+    }
+
+    void FitHeightToContent()
+    {
+        if (manualSize || collapsed || activeTab != "工作区" || contentScroll is null) return;
+        var extent = contentScroll.ExtentHeight;
+        var viewport = contentScroll.ViewportHeight;
+        if (extent <= 0 || viewport <= 0) return;
+        var chrome = Height - viewport;
+        var area = SystemParameters.WorkArea;
+        var minHeight = Math.Min(HeaderH + 2 * CellH + Pad * 2, Math.Max(HeaderH + Pad, area.Height - 60));
+        var maxHeight = Math.Max(minHeight, area.Height - 60);
+        var target = Math.Clamp(Math.Ceiling(chrome + extent + 1), minHeight, maxHeight);
+        if (Math.Abs(Height - target) < 1) return;
+        Height = target;
+        expandedHeight = target;
     }
 
     void ShowViewMenu()
@@ -1560,7 +1583,7 @@ internal sealed class DeskBoxWindow : Window
         scaleIndex = Math.Clamp(scale, 0, Scales.Length - 1);
         listMode = list;
         UpdateViewButton();
-        ResizeForCurrentView();
+        if (!manualSize) ResizeForCurrentView();
         RememberCurrentTabView();
         BuildGrid();
     }
@@ -1926,7 +1949,7 @@ internal sealed class DeskBoxWindow : Window
             {
                 activeTab = tab;
                 if (collapsed) ExpandBox(); // 折叠条上点分类标签：直接展开并切到该分类
-                ApplyTabView(tab, adjustHeight: true);
+                ApplyTabView(tab, adjustHeight: false);
                 BuildTabs();
                 BuildGrid();
             };
@@ -1962,6 +1985,7 @@ internal sealed class DeskBoxWindow : Window
                 Margin = new Thickness(18, 26, 0, 0),
             });
             RefreshSelectionVisuals();
+            QueueWorkspaceAutoFit();
             return;
         }
         foreach (var item in visible)
@@ -1972,6 +1996,7 @@ internal sealed class DeskBoxWindow : Window
         }
         RefreshSelectionVisuals();
         EnsureMinimizedSnapshots();
+        QueueWorkspaceAutoFit();
     }
 
     List<DeskOrganizer.DesktopItem> SelectedItems()
@@ -2162,14 +2187,6 @@ internal sealed class DeskBoxWindow : Window
         var scale = Scales[Math.Min(scaleIndex, Scales.Length - 1)];
         var cardWidth = Math.Max(124, 188 * scale);
         var previewHeight = Math.Max(78, 116 * scale);
-        var fallback = new Image
-        {
-            Width = 40, Height = 40,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        RenderOptions.SetBitmapScalingMode(fallback, BitmapScalingMode.HighQuality);
-        LoadWindowIconAsync(fallback, item);
         var snapshot = new Image
         {
             Stretch = Stretch.UniformToFill,
@@ -2184,7 +2201,6 @@ internal sealed class DeskBoxWindow : Window
             Background = new SolidColorBrush(Color.FromArgb(100, 0, 0, 0)),
         };
         previewHost.Children.Add(snapshot);
-        previewHost.Children.Add(fallback);
         var title = new TextBlock
         {
             Text = DisplayName(item),
@@ -2211,20 +2227,9 @@ internal sealed class DeskBoxWindow : Window
         card.MouseLeave += (_, _) => SetTileHover(card, item, false);
         var sourceHandle = DeskOrganizer.WindowHandleOf(item.FullPath);
         windowPreviewHosts.Add((previewHost, sourceHandle));
-        windowPreviewSlots[sourceHandle] = (snapshot, fallback);
-        ApplyCachedSnapshot(snapshot, fallback, sourceHandle);
+        windowPreviewSlots[sourceHandle] = snapshot;
+        ApplyCachedSnapshot(snapshot, sourceHandle);
         return card;
-    }
-
-    async void LoadWindowIconAsync(Image target, DeskOrganizer.DesktopItem item)
-    {
-        try
-        {
-            if (string.IsNullOrWhiteSpace(item.Target)) return;
-            var source = await ShellIcons.LoadAsync(item.Target);
-            if (source != null) target.Source = source;
-        }
-        catch { }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -2242,6 +2247,7 @@ internal sealed class DeskBoxWindow : Window
     [DllImport("dwmapi.dll")] static extern int DwmRegisterThumbnail(IntPtr hwndDestination, IntPtr hwndSource, out IntPtr thumbnailId);
     [DllImport("dwmapi.dll")] static extern int DwmUpdateThumbnailProperties(IntPtr thumbnailId, ref DwmThumbnailProperties properties);
     [DllImport("dwmapi.dll")] static extern int DwmUnregisterThumbnail(IntPtr thumbnailId);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out ThumbRect rect);
 
     void ClearWindowThumbnails()
     {
@@ -2272,7 +2278,15 @@ internal sealed class DeskBoxWindow : Window
         }
         foreach (var (host, source) in windowPreviewHosts)
         {
-            if (source == IntPtr.Zero || !host.IsVisible || host.ActualWidth < 1 || host.ActualHeight < 1) continue;
+            if (source == IntPtr.Zero || !IsWindow(source) || !host.IsVisible || host.ActualWidth < 1 || host.ActualHeight < 1) continue;
+            if (IsIconic(source))
+            {
+                // 最小化窗口没有 DWM 缩略画面，改用 PrintWindow 截取的真实画面
+                HideThumbnail(source);
+                if (!windowSnapshots.ContainsKey(source) && pendingSnapshotCaptures.Add(source))
+                    _ = CaptureMinimizedSnapshotAsync(source);
+                continue;
+            }
             var topLeft = host.PointToScreen(new Point(0, 0));
             var x = (int)Math.Round(topLeft.X - origin.X) + 1;
             var y = (int)Math.Round(topLeft.Y - origin.Y) + 1;
@@ -2284,35 +2298,70 @@ internal sealed class DeskBoxWindow : Window
                 if (DwmRegisterThumbnail(boxHwnd, source, out thumb) != 0) continue;
                 dwmThumbnails[source] = thumb;
             }
-            var fullyInView = x >= viewLeft && y >= viewTop && x + w <= viewRight && y + h <= viewBottom;
+            // 卡片只露出一部分时，把缩略图裁剪到可见区域而不是整张隐藏，这样滚动中的卡片也能看到真实内容
+            int left = x, top = y, right = x + w, bottom = y + h;
+            if (contentScroll is not null && viewRight > viewLeft && viewBottom > viewTop)
+            {
+                left = Math.Max(left, (int)Math.Ceiling(viewLeft));
+                top = Math.Max(top, (int)Math.Ceiling(viewTop));
+                right = Math.Min(right, (int)Math.Floor(viewRight));
+                bottom = Math.Min(bottom, (int)Math.Floor(viewBottom));
+            }
+            if (right <= left || bottom <= top) { HideThumbnail(source); continue; }
+            var flags = 0x1 | 0x4 | 0x8;
+            var rcSource = new ThumbRect();
+            if (left != x || top != y || right != x + w || bottom != y + h)
+            {
+                if (!GetWindowRect(source, out var windowRect) || windowRect.Right <= windowRect.Left || windowRect.Bottom <= windowRect.Top)
+                {
+                    HideThumbnail(source);
+                    continue;
+                }
+                int sourceWidth = windowRect.Right - windowRect.Left, sourceHeight = windowRect.Bottom - windowRect.Top;
+                flags |= 0x2;
+                rcSource = new ThumbRect
+                {
+                    Left = (int)Math.Round((left - x) * (double)sourceWidth / w),
+                    Top = (int)Math.Round((top - y) * (double)sourceHeight / h),
+                    Right = (int)Math.Round((right - x) * (double)sourceWidth / w),
+                    Bottom = (int)Math.Round((bottom - y) * (double)sourceHeight / h),
+                };
+            }
             var properties = new DwmThumbnailProperties
             {
-                dwFlags = 0x1 | 0x4 | 0x8,
-                rcDestination = new ThumbRect { Left = x, Top = y, Right = x + w, Bottom = y + h },
+                dwFlags = flags,
+                rcDestination = new ThumbRect { Left = left, Top = top, Right = right, Bottom = bottom },
+                rcSource = rcSource,
                 opacity = 255,
-                fVisible = fullyInView ? 1 : 0,
+                fVisible = 1,
                 fSourceClientAreaOnly = 0,
             };
             try { DwmUpdateThumbnailProperties(thumb, ref properties); } catch { }
         }
     }
 
-    void ApplyCachedSnapshot(Image snapshot, Image fallback, IntPtr hwnd)
+    void HideThumbnail(IntPtr source)
+    {
+        if (!dwmThumbnails.TryGetValue(source, out var thumb)) return;
+        var properties = new DwmThumbnailProperties { dwFlags = 0x8, fVisible = 0 };
+        try { DwmUpdateThumbnailProperties(thumb, ref properties); } catch { }
+    }
+
+    void ApplyCachedSnapshot(Image snapshot, IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero || !windowSnapshots.TryGetValue(hwnd, out var cached)) return;
         snapshot.Source = cached;
         snapshot.Visibility = Visibility.Visible;
-        fallback.Visibility = Visibility.Collapsed;
     }
 
     void EnsureMinimizedSnapshots()
     {
-        foreach (var (hwnd, slot) in windowPreviewSlots)
+        foreach (var (hwnd, snapshot) in windowPreviewSlots)
         {
             if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsIconic(hwnd)) continue;
             if (windowSnapshots.ContainsKey(hwnd))
             {
-                ApplyCachedSnapshot(slot.Snapshot, slot.Fallback, hwnd);
+                ApplyCachedSnapshot(snapshot, hwnd);
                 continue;
             }
             if (!pendingSnapshotCaptures.Add(hwnd)) continue;
@@ -2340,9 +2389,9 @@ internal sealed class DeskBoxWindow : Window
             SetWindowPlacement(hwnd, ref placement);
             if (bitmap is null || !IsLoaded) return;
             windowSnapshots[hwnd] = bitmap;
-            foreach (var (handle, slot) in windowPreviewSlots)
+            foreach (var (handle, snapshot) in windowPreviewSlots)
             {
-                if (handle == hwnd) ApplyCachedSnapshot(slot.Snapshot, slot.Fallback, hwnd);
+                if (handle == hwnd) ApplyCachedSnapshot(snapshot, hwnd);
             }
         }
         catch { }
@@ -2860,6 +2909,7 @@ internal sealed class DeskBoxWindow : Window
             var maxHeight = Math.Max(HeaderH + 2 * CellH + Pad * 2, area.Height - 60);
             Width = Math.Clamp(Width + e.HorizontalChange, Math.Min(620, Math.Max(320, area.Width - 40)), maxWidth);
             Height = Math.Clamp(Height + e.VerticalChange, Math.Min(HeaderH + 2 * CellH + Pad * 2, Math.Max(HeaderH + Pad, area.Height - 60)), maxHeight);
+            manualSize = true;
             if (!collapsed) expandedHeight = Height;
         };
         grip.DragCompleted += (_, _) => SaveBounds();
