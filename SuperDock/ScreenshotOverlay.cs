@@ -66,6 +66,7 @@ sealed class CaptureWindow : Window
     {
         this.owner=owner;this.settings=settings;translateMode=translate;
         WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;ShowInTaskbar=false;Topmost=true;ShowActivated=true;Background=Brushes.Black;Cursor=Cursors.Cross;Title="windock · 截图";
+        UseLayoutRounding=true;SnapsToDevicePixels=true;
         frame.Stretch=Stretch.Fill;RenderOptions.SetBitmapScalingMode(frame,BitmapScalingMode.NearestNeighbor);
         dim.IsHitTestVisible=false;selectionBorder.IsHitTestVisible=false;sizeLabel.IsHitTestVisible=false;
         chrome.Children.Add(dim);chrome.Children.Add(selectionBorder);chrome.Children.Add(sizeLabel);
@@ -83,7 +84,7 @@ sealed class CaptureWindow : Window
         smartFrame=new Rectangle{Stroke=new SolidColorBrush(Color.FromRgb(111,207,255)),StrokeThickness=1.6,Fill=new SolidColorBrush(Color.FromArgb(26,255,255,255)),Visibility=Visibility.Hidden,IsHitTestVisible=false};
         smartLabel=new TextBlock{Foreground=Brushes.White,FontSize=12,FontWeight=FontWeights.SemiBold,Background=new SolidColorBrush(Color.FromArgb(220,34,37,41)),Padding=new Thickness(7,3,7,3),Visibility=Visibility.Hidden,IsHitTestVisible=false};
         chrome.Children.Add(smartFrame);chrome.Children.Add(smartLabel);
-        smartTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(85)};
+        smartTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(110)};
         smartTimer.Tick+=(_,_)=>{smartTimer!.Stop();StartSmartRefine();};
         root.Children.Add(frame);root.Children.Add(layer);root.Children.Add(chrome);
         layer.Visibility=Visibility.Hidden; // 完成框选前不响应标注
@@ -164,6 +165,7 @@ sealed class CaptureWindow : Window
     uint smartToken;
     bool smartRefining;
     Point smartRefinePoint;Rect smartRefineWindow;IntPtr smartRefineHandle;
+    IntPtr smartWindowHandle;
     readonly Canvas picker=new(){IsHitTestVisible=false,Visibility=Visibility.Hidden};
     Rectangle quadrantTl=null!,quadrantTr=null!,quadrantBl=null!,quadrantBr=null!;
     TextBlock coordText=null!,colorText=null!,copyHint=null!;
@@ -207,6 +209,7 @@ sealed class CaptureWindow : Window
         smartToken++;
         smartTimer?.Stop();
         smartRefineHandle=IntPtr.Zero;
+        smartWindowHandle=IntPtr.Zero;
     }
     void ShowSmartRect(Rect rect)
     {
@@ -250,7 +253,8 @@ sealed class CaptureWindow : Window
         var hit=FindWindowAt(phys);
         if(hit is { } found&&found.Bounds.Width>=48&&found.Bounds.Height>=48)
         {
-            ShowSmartRect(found.Bounds);
+            // 光标还在同一个窗口内移动时不要立刻把识别框重置回整窗：等停下来再统一细化，避免识别框来回跳动。
+            if(smartWindowHandle!=found.Handle){ShowSmartRect(found.Bounds);smartWindowHandle=found.Handle;}
             smartRefineHandle=found.Handle;smartRefinePoint=phys;smartRefineWindow=found.Bounds;
             smartToken++;
             smartTimer?.Stop();smartTimer?.Start();
@@ -272,7 +276,7 @@ sealed class CaptureWindow : Window
                     smartRefining=false;
                     if(selected||selecting)return;
                     if(token!=smartToken){smartTimer?.Stop();smartTimer?.Start();return;}
-                    if(region is { } r&&r.Width>=48&&r.Height>=48)ShowSmartRect(r);
+                    ShowSmartRect(region is { } r&&r.Width>=48&&r.Height>=48?r:window);
                 }));
             }
             catch{}
