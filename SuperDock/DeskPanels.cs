@@ -2106,8 +2106,8 @@ internal sealed class DeskBoxWindow : Window
     FrameworkElement BuildWindowCard(DeskOrganizer.DesktopItem item)
     {
         var scale = Scales[Math.Min(scaleIndex, Scales.Length - 1)];
-        var cardWidth = Math.Max(132, 206 * scale);
-        var previewHeight = Math.Max(84, 128 * scale);
+        var cardWidth = Math.Max(124, 188 * scale);
+        var previewHeight = Math.Max(78, 116 * scale);
         var fallback = new Image
         {
             Width = 40, Height = 40,
@@ -2196,6 +2196,15 @@ internal sealed class DeskBoxWindow : Window
         if (boxHwnd == IntPtr.Zero) return;
         var origin = PointToScreen(new Point(0, 0));
         var dpi = VisualTreeHelper.GetDpi(this);
+        double viewLeft = 0, viewTop = 0, viewRight = 0, viewBottom = 0;
+        if (contentScroll is not null)
+        {
+            var viewOrigin = contentScroll.PointToScreen(new Point(0, 0));
+            viewLeft = viewOrigin.X - origin.X;
+            viewTop = viewOrigin.Y - origin.Y;
+            viewRight = viewLeft + contentScroll.ActualWidth * dpi.DpiScaleX;
+            viewBottom = viewTop + contentScroll.ActualHeight * dpi.DpiScaleY;
+        }
         foreach (var (host, source) in windowPreviewHosts)
         {
             if (source == IntPtr.Zero || !host.IsVisible || host.ActualWidth < 1 || host.ActualHeight < 1) continue;
@@ -2210,12 +2219,13 @@ internal sealed class DeskBoxWindow : Window
                 if (DwmRegisterThumbnail(boxHwnd, source, out thumb) != 0) continue;
                 dwmThumbnails[source] = thumb;
             }
+            var fullyInView = x >= viewLeft && y >= viewTop && x + w <= viewRight && y + h <= viewBottom;
             var properties = new DwmThumbnailProperties
             {
                 dwFlags = 0x1 | 0x4 | 0x8,
                 rcDestination = new ThumbRect { Left = x, Top = y, Right = x + w, Bottom = y + h },
                 opacity = 255,
-                fVisible = 1,
+                fVisible = fullyInView ? 1 : 0,
                 fSourceClientAreaOnly = 0,
             };
             try { DwmUpdateThumbnailProperties(thumb, ref properties); } catch { }
@@ -2626,10 +2636,11 @@ internal sealed class DeskBoxWindow : Window
     {
         var grip = new Thumb
         {
-            Width = 22,
-            Height = 22,
+            Width = 26,
+            Height = 26,
             Cursor = Cursors.SizeNWSE,
             Background = Brushes.Transparent,
+            ToolTip = "拖动调整大小",
         };
         // Thumb 默认主题模板有可见背景，换成完全透明的
         var gripTemplate = new ControlTemplate(typeof(Thumb));
@@ -2653,7 +2664,7 @@ internal sealed class DeskBoxWindow : Window
         var lines = new Polyline
         {
             Points = points,
-            Stroke = new SolidColorBrush(Color.FromArgb(0, 255, 255, 255)),
+            Stroke = new SolidColorBrush(Color.FromArgb(95, 255, 255, 255)),
             StrokeThickness = 1.4,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
@@ -2663,17 +2674,18 @@ internal sealed class DeskBoxWindow : Window
         };
         var host = new Grid
         {
-            Width = 22,
-            Height = 22,
+            Width = 26,
+            Height = 26,
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Bottom,
             Margin = new Thickness(0, 0, 6, 4),
+            ToolTip = "拖动调整大小",
         };
         host.Children.Add(lines);
         host.Children.Add(grip);
         resizeGripHost = host;
-        grip.MouseEnter += (_, _) => lines.Stroke = new SolidColorBrush(Color.FromArgb(190, 255, 255, 255));
-        grip.MouseLeave += (_, _) => lines.Stroke = new SolidColorBrush(Color.FromArgb(0, 255, 255, 255));
+        grip.MouseEnter += (_, _) => lines.Stroke = new SolidColorBrush(Color.FromArgb(235, 255, 255, 255));
+        grip.MouseLeave += (_, _) => lines.Stroke = new SolidColorBrush(Color.FromArgb(95, 255, 255, 255));
         if (Content is Border shell && shell.Child is Grid root)
         {
             Grid.SetRow(host, 2);
