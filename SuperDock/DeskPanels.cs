@@ -336,6 +336,8 @@ internal sealed class DeskBoxWindow : Window
     // 批量选择：Ctrl/Shift 点选、空白处拖框、Ctrl+A 全选；选中项可批量拖出或删除。
     readonly HashSet<string> selectedPaths = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, Border> tileByPath = new(StringComparer.OrdinalIgnoreCase);
+    readonly List<(FrameworkElement Host, IntPtr Source)> windowPreviewHosts = [];
+    readonly Dictionary<IntPtr, IntPtr> dwmThumbnails = new();
     string? anchorPath;
     string? collapseOnUpPath;
     string? hoverPath;
@@ -486,7 +488,9 @@ internal sealed class DeskBoxWindow : Window
         Closed += (_, _) => CancelClickAction();
         Closed += (_, _) => SaveBounds();
         Loaded += (_, _) => StartAutoRefresh();
+        LayoutUpdated += (_, _) => UpdateWindowThumbnails();
         Closed += (_, _) => StopAutoRefresh();
+        Closed += (_, _) => ClearWindowThumbnails();
         AttachResizeGrip();
     }
 
@@ -755,6 +759,7 @@ internal sealed class DeskBoxWindow : Window
             Background = Brushes.Transparent,
         };
         contentScroll = scroll;
+        scroll.ScrollChanged += (_, _) => UpdateWindowThumbnails();
         iconGrid.Margin = new Thickness(6, 2, 6, 2);
         listPanel.Margin = new Thickness(6, 2, 6, 2);
         listPanel.Visibility = Visibility.Collapsed;
@@ -1882,6 +1887,7 @@ internal sealed class DeskBoxWindow : Window
         ResetDrag();
         hoverPath = null;
         tileByPath.Clear();
+        ClearWindowThumbnails();
         iconGrid.Children.Clear();
         listPanel.Children.Clear();
         iconGrid.Visibility = listMode ? Visibility.Collapsed : Visibility.Visible;
@@ -2097,8 +2103,128 @@ internal sealed class DeskBoxWindow : Window
         catch { }
     }
 
+    FrameworkElement BuildWindowCard(DeskOrganizer.DesktopItem item)
+    {
+        var scale = Scales[Math.Min(scaleIndex, Scales.Length - 1)];
+        var cardWidth = Math.Max(132, 206 * scale);
+        var previewHeight = Math.Max(84, 128 * scale);
+        var fallback = new Image
+        {
+            Width = 40, Height = 40,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        RenderOptions.SetBitmapScalingMode(fallback, BitmapScalingMode.HighQuality);
+        LoadWindowIconAsync(fallback, item);
+        var previewHost = new Grid
+        {
+            Width = cardWidth,
+            Height = previewHeight,
+            ClipToBounds = true,
+            Background = new SolidColorBrush(Color.FromArgb(100, 0, 0, 0)),
+        };
+        previewHost.Children.Add(fallback);
+        var title = new TextBlock
+        {
+            Text = DisplayName(item),
+            FontSize = 10.5 * scale,
+            Foreground = new SolidColorBrush(Color.FromArgb(235, 255, 255, 255)),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            Margin = new Thickness(8, 5, 8, 6),
+            ToolTip = item.Name,
+        };
+        var card = new Border
+        {
+            Width = cardWidth,
+            Background = Brushes.Transparent,
+            CornerRadius = new CornerRadius(8),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(60, 255, 255, 255)),
+            BorderThickness = new Thickness(1),
+            Margin = new Thickness(4, 4, 4, 4),
+            Cursor = Cursors.Hand,
+            Child = new StackPanel { Children = { previewHost, title } },
+        };
+        WireTile(card, card, item);
+        card.MouseEnter += (_, _) => SetTileHover(card, item, true);
+        card.MouseLeave += (_, _) => SetTileHover(card, item, false);
+        windowPreviewHosts.Add((previewHost, DeskOrganizer.WindowHandleOf(item.FullPath)));
+        return card;
+    }
+
+    async void LoadWindowIconAsync(Image target, DeskOrganizer.DesktopItem item)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(item.Target)) return;
+            var source = await ShellIcons.LoadAsync(item.Target);
+            if (source != null) target.Source = source;
+        }
+        catch { }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ThumbRect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct DwmThumbnailProperties
+    {
+        public int dwFlags;
+        public ThumbRect rcDestination;
+        public ThumbRect rcSource;
+        public byte opacity;
+        public int fVisible;
+        public int fSourceClientAreaOnly;
+    }
+    [DllImport("dwmapi.dll")] static extern int DwmRegisterThumbnail(IntPtr hwndDestination, IntPtr hwndSource, out IntPtr thumbnailId);
+    [DllImport("dwmapi.dll")] static extern int DwmUpdateThumbnailProperties(IntPtr thumbnailId, ref DwmThumbnailProperties properties);
+    [DllImport("dwmapi.dll")] static extern int DwmUnregisterThumbnail(IntPtr thumbnailId);
+
+    void ClearWindowThumbnails()
+    {
+        foreach (var thumb in dwmThumbnails.Values)
+        {
+            try { DwmUnregisterThumbnail(thumb); } catch { }
+        }
+        dwmThumbnails.Clear();
+        windowPreviewHosts.Clear();
+    }
+
+    void UpdateWindowThumbnails()
+    {
+        if (windowPreviewHosts.Count == 0) return;
+        var boxHwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        if (boxHwnd == IntPtr.Zero) return;
+        var origin = PointToScreen(new Point(0, 0));
+        var dpi = VisualTreeHelper.GetDpi(this);
+        foreach (var (host, source) in windowPreviewHosts)
+        {
+            if (source == IntPtr.Zero || !host.IsVisible || host.ActualWidth < 1 || host.ActualHeight < 1) continue;
+            var topLeft = host.PointToScreen(new Point(0, 0));
+            var x = (int)Math.Round(topLeft.X - origin.X) + 1;
+            var y = (int)Math.Round(topLeft.Y - origin.Y) + 1;
+            var w = (int)Math.Round(host.ActualWidth * dpi.DpiScaleX) - 2;
+            var h = (int)Math.Round(host.ActualHeight * dpi.DpiScaleY) - 2;
+            if (w <= 0 || h <= 0) continue;
+            if (!dwmThumbnails.TryGetValue(source, out var thumb))
+            {
+                if (DwmRegisterThumbnail(boxHwnd, source, out thumb) != 0) continue;
+                dwmThumbnails[source] = thumb;
+            }
+            var properties = new DwmThumbnailProperties
+            {
+                dwFlags = 0x1 | 0x4 | 0x8,
+                rcDestination = new ThumbRect { Left = x, Top = y, Right = x + w, Bottom = y + h },
+                opacity = 255,
+                fVisible = 1,
+                fSourceClientAreaOnly = 0,
+            };
+            try { DwmUpdateThumbnailProperties(thumb, ref properties); } catch { }
+        }
+    }
+
     FrameworkElement BuildIconCell(DeskOrganizer.DesktopItem item)
     {
+        if (DeskOrganizer.IsWindowPath(item.FullPath)) return BuildWindowCard(item);
         var cell = new StackPanel
         {
             Width = CellW - 10,
