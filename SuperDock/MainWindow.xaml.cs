@@ -112,7 +112,7 @@ public partial class MainWindow : Window
     bool reflectionPending;
     readonly DispatcherTimer shimmerTimer = new(){Interval=TimeSpan.FromSeconds(12)};
     readonly Dictionary<Border, string> runningIndicators = new();
-    readonly DispatcherTimer runningTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
+    readonly DispatcherTimer runningTimer = new() { Interval = TimeSpan.FromMilliseconds(2000) };
     bool refreshingRunning;
     bool closed;
     bool entryRefreshPending;
@@ -138,7 +138,7 @@ public partial class MainWindow : Window
     readonly DispatcherTimer closeTimer = new() { Interval = TimeSpan.FromMilliseconds(320) };
     readonly DispatcherTimer hideTimer = new() { Interval = TimeSpan.FromMilliseconds(850) };
     readonly DispatcherTimer hotkeyWatchdog = new() { Interval = TimeSpan.FromSeconds(5) };
-    readonly DispatcherTimer foregroundTimer = new() { Interval = TimeSpan.FromMilliseconds(75) };
+    readonly DispatcherTimer foregroundTimer = new() { Interval = TimeSpan.FromMilliseconds(150) };
     IntPtr lastExternalForeground;
     IntPtr clickForeground;
     Entry? draggingEntry;

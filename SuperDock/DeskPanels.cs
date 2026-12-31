@@ -609,7 +609,6 @@ internal sealed class DeskBoxWindow : Window
     {
         StopAutoRefresh();
         autoRefreshActive = true;
-        recycleHasItems = ShellIcons.RecycleBinHasItems();
         foreach (var root in new[] { Environment.GetFolderPath(Environment.SpecialFolder.Desktop), Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory) })
         {
             if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
@@ -631,15 +630,7 @@ internal sealed class DeskBoxWindow : Window
         }
         fileRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
         fileRefreshTimer.Tick += (_, _) => { fileRefreshTimer!.Stop(); AutoRescan(); };
-        // 回收站空/满没有可靠的文件事件，定时查询当前状态，状态翻转时刷新图标。
-        recycleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
-        recycleTimer.Tick += (_, _) =>
-        {
-            if (ShellIcons.RecycleBinHasItems() == recycleHasItems) return;
-            recycleHasItems = !recycleHasItems;
-            QueueAutoRescan();
-        };
-        recycleTimer.Start();
+        // 回收站状态只在重扫时读取，避免后台线程反复查询 Shell 导致 CPU 占用。
         DeskOrganizer.EnsureWorkspaceDirectory();
         try
         {

@@ -32,7 +32,7 @@ internal sealed class WidgetView : Border
             }
             if(!performance){var link=new TextBlock{Text="天气数据：Open-Meteo · 模型估算",FontSize=10,Foreground=Brushes.LightSlateGray,Margin=new Thickness(0,14,0,0)};body.Children.Add(link);}
         }
-        timer=new DispatcherTimer{Interval=performance?TimeSpan.FromSeconds(2):TimeSpan.FromMinutes(15)};
+        timer=new DispatcherTimer{Interval=performance?TimeSpan.FromSeconds(5):TimeSpan.FromMinutes(15)};
         timer.Tick+=async(_,_)=>await Update();
         Loaded+=async(_,_)=>{active=true;if(performance)monitor=new PerformanceMonitor();timer.Start();await Update();};
         Unloaded+=(_,_)=>{active=false;timer.Stop();cancel.Cancel();if(!busy){monitor?.Dispose();monitor=null;}};
