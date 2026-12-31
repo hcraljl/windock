@@ -1043,7 +1043,13 @@ internal sealed class DeskBoxWindow : Window
     {
         if (e.ChangedButton != MouseButton.Left || e.Handled) return;
         var source = e.OriginalSource as DependencyObject;
-        if (NoteAt(source) is { } note) { ClipboardNotes.Restore(note); e.Handled = true; return; }
+        if (NoteAt(source) is { } note)
+        {
+            if (IsNoteDelete(source)) ClipboardNotes.Remove(note);
+            else ClipboardNotes.Restore(note);
+            e.Handled = true;
+            return;
+        }
         if (InsideTile(source) || InsideScrollBar(source)) return;
         if (dragCandidate || dragging) ResetDrag();
         var ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
@@ -1070,11 +1076,20 @@ internal sealed class DeskBoxWindow : Window
     {
         while (node is not null && !ReferenceEquals(node, gridHost))
         {
-            if (node is Button) return null;
             if (node is Border { Tag: ClipboardNote note }) return note;
             node = node is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node);
         }
         return null;
+    }
+
+    bool IsNoteDelete(DependencyObject? node)
+    {
+        while (node is not null && !ReferenceEquals(node, gridHost))
+        {
+            if (node is FrameworkElement { Tag: "note-delete" }) return true;
+            node = node is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node);
+        }
+        return false;
     }
 
     bool InsideTile(DependencyObject? node)
@@ -2149,11 +2164,7 @@ internal sealed class DeskBoxWindow : Window
             Focusable = false,
             ToolTip = "删除这条便签",
         };
-        deleteButton.PreviewMouseLeftButtonDown += (_, e) =>
-        {
-            e.Handled = true;
-            ClipboardNotes.Remove(note);
-        };
+        deleteButton.Tag = "note-delete";
         layout.Children.Add(deleteButton);
         content.Measure(new Size(Math.Max(0, cardWidth - 2), double.PositiveInfinity));
         card.Width = cardWidth;
