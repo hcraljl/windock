@@ -2114,7 +2114,6 @@ internal sealed class DeskBoxWindow : Window
                 Foreground = new SolidColorBrush(Color.FromArgb(240, 255, 255, 255)),
                 TextWrapping = TextWrapping.Wrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxHeight = 204,
                 MaxWidth = 270,
             };
             block.Measure(new Size(270, double.PositiveInfinity));
@@ -2150,9 +2149,15 @@ internal sealed class DeskBoxWindow : Window
             Focusable = false,
             ToolTip = "删除这条便签",
         };
-        deleteButton.Click += (_, _) => ClipboardNotes.Remove(note);
+        deleteButton.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            e.Handled = true;
+            ClipboardNotes.Remove(note);
+        };
         layout.Children.Add(deleteButton);
+        content.Measure(new Size(Math.Max(0, cardWidth - 2), double.PositiveInfinity));
         card.Width = cardWidth;
+        card.Height = Math.Ceiling(content.DesiredSize.Height) + 2;
         card.Child = layout;
         card.MouseEnter += (_, _) =>
         {
