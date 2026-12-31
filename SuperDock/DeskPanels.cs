@@ -1933,12 +1933,13 @@ internal sealed class DeskBoxWindow : Window
     void BuildTabs()
     {
         tabsPanel.Children.Clear();
-        // 工作区始终显示；其余只展示非空分类；标签不带数字
-        var categories = new List<string> { "工作区" };
-        categories.AddRange(DeskOrganizer.AllCategories.Select(DeskOrganizer.CategoryName)
-            .Where(name => items.Any(i => DeskOrganizer.CategoryName(i.Cat) == name)));
+        // 工作区始终显示（放在便签右边）；其余只展示非空分类；标签不带数字
+        var categories = DeskOrganizer.AllCategories.Select(DeskOrganizer.CategoryName)
+            .Where(name => items.Any(i => DeskOrganizer.CategoryName(i.Cat) == name)).ToList();
         categories.Add("便签");
-        if (activeTab == "全部" || !categories.Contains(activeTab)) activeTab = categories[0];
+        categories.Add("工作区");
+        if (activeTab == "全部" || !categories.Contains(activeTab))
+            activeTab = categories.Contains("工作区") ? "工作区" : categories[0];
         foreach (var tab in categories)
         {
             var selected = tab == activeTab;
@@ -2227,11 +2228,26 @@ internal sealed class DeskBoxWindow : Window
                 break;
             default:
             {
+                var workspace = activeTab == "工作区";
                 if (!orders.TryGetValue(activeTab, out var order) || order.Count == 0)
-                    return list.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ToList();
-                // 用户拖出来的顺序优先；新出现的文件排在末尾。
+                {
+                    var byName = list.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase);
+                    return workspace
+                        ? byName.OrderBy(i => DeskOrganizer.IsWindowPath(i.FullPath) ? 0 : 1).ToList()
+                        : byName.ToList();
+                }
+                // 用户拖出来的顺序优先；工作区里新打开的窗口排在最前，新拖入/解压的文件排末尾。
                 var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 for (var i = 0; i < order.Count; i++) rank[order[i]] = i;
+                if (workspace)
+                {
+                    var ranked = list.Where(i => rank.ContainsKey(i.FullPath)).OrderBy(i => rank[i.FullPath]).ToList();
+                    var newWindows = list.Where(i => !rank.ContainsKey(i.FullPath) && DeskOrganizer.IsWindowPath(i.FullPath))
+                        .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase);
+                    var newFiles = list.Where(i => !rank.ContainsKey(i.FullPath) && !DeskOrganizer.IsWindowPath(i.FullPath))
+                        .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase);
+                    return newWindows.Concat(ranked).Concat(newFiles).ToList();
+                }
                 return list
                     .OrderBy(i => rank.TryGetValue(i.FullPath, out var index) ? index : int.MaxValue)
                     .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
