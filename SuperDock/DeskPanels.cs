@@ -107,7 +107,7 @@ internal static class DeskPanels
         if (box is not { } win)
         {
             Show();
-            if (box is { } shown) BringToFront(shown);
+            if (box is { } shown) { shown.Rescan(); BringToFront(shown); }
             ActivityStore.Write("桌面整理", message: "Win+D 已显示桌面分组");
             return;
         }
@@ -120,6 +120,7 @@ internal static class DeskPanels
         }
         if (win.WindowState == WindowState.Minimized) win.WindowState = WindowState.Normal;
         win.Show();
+        win.Rescan();
         BringToFront(win);
         DesktopIconHost.KeepHidden();
         StartIconGuard();
@@ -542,7 +543,7 @@ internal sealed class DeskBoxWindow : Window
         Closed += (_, _) => CancelClickAction();
         Closed += (_, _) => SaveBounds();
         Loaded += (_, _) => StartAutoRefresh();
-        LayoutUpdated += (_, _) => UpdateWindowThumbnails();
+
         Closed += (_, _) => StopAutoRefresh();
         Closed += (_, _) => ClearWindowThumbnails();
         ClipboardNotes.Changed += OnClipboardNotesChanged;
@@ -656,16 +657,6 @@ internal sealed class DeskBoxWindow : Window
         }
         catch { /* 工作区目录监视失败不影响手动刷新 */ }
         workspaceSignature = DeskOrganizer.WorkspaceWindowsSignature();
-        workspaceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
-        workspaceTimer.Tick += (_, _) =>
-        {
-            if (!autoRefreshActive || !IsLoaded || dragging || dragCandidate || marqueeActive || renameBox != null) return;
-            var signature = DeskOrganizer.WorkspaceWindowsSignature();
-            if (string.Equals(signature, workspaceSignature, StringComparison.Ordinal)) return;
-            workspaceSignature = signature;
-            Rescan();
-        };
-        workspaceTimer.Start();
     }
 
     void StopAutoRefresh()
@@ -815,7 +806,7 @@ internal sealed class DeskBoxWindow : Window
             Background = Brushes.Transparent,
         };
         contentScroll = scroll;
-        scroll.ScrollChanged += (_, _) => UpdateWindowThumbnails();
+
         iconGrid.Margin = new Thickness(6, 2, 6, 2);
         listPanel.Margin = new Thickness(6, 2, 6, 2);
         listPanel.Visibility = Visibility.Collapsed;
@@ -1802,7 +1793,7 @@ internal sealed class DeskBoxWindow : Window
         }
     }
 
-    void Rescan()
+    internal void Rescan()
     {
         try { items = DeskOrganizer.Scan(); }
         catch (Exception ex) { ActivityStore.Write("桌面扫描失败", message: ex.Message); }
@@ -2037,7 +2028,7 @@ internal sealed class DeskBoxWindow : Window
             if (element is Border tile && tile.Tag is string path) tileByPath[path] = tile;
         }
         RefreshSelectionVisuals();
-        EnsureMinimizedSnapshots();
+        EnsureWindowSnapshots();
         QueueWorkspaceAutoFit();
     }
 
@@ -2491,7 +2482,7 @@ internal sealed class DeskBoxWindow : Window
                 // 最小化窗口没有 DWM 缩略画面，改用 PrintWindow 截取的真实画面
                 HideThumbnail(source);
                 if (!windowSnapshots.ContainsKey(source) && pendingSnapshotCaptures.Add(source))
-                    _ = CaptureMinimizedSnapshotAsync(source);
+                    _ = CaptureWindowSnapshotAsync(source);
                 continue;
             }
             var topLeft = host.PointToScreen(new Point(0, 0));
@@ -2561,39 +2552,47 @@ internal sealed class DeskBoxWindow : Window
         snapshot.Visibility = Visibility.Visible;
     }
 
-    void EnsureMinimizedSnapshots()
+    void EnsureWindowSnapshots()
     {
         foreach (var (hwnd, snapshot) in windowPreviewSlots)
         {
-            if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsIconic(hwnd)) continue;
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) continue;
             if (windowSnapshots.ContainsKey(hwnd))
             {
                 ApplyCachedSnapshot(snapshot, hwnd);
                 continue;
             }
             if (!pendingSnapshotCaptures.Add(hwnd)) continue;
-            _ = CaptureMinimizedSnapshotAsync(hwnd);
+            _ = CaptureWindowSnapshotAsync(hwnd);
         }
     }
 
     // 最小化窗口的 DWM 缩略图拿不到画面，这里在 cloak 保护下临时恢复一次窗口给 PrintWindow 截真图，
     // 随后立刻最小化回原位，用户看不到窗口被还原。
-    async Task CaptureMinimizedSnapshotAsync(IntPtr hwnd)
+    async Task CaptureWindowSnapshotAsync(IntPtr hwnd)
     {
         try
         {
-            if (!IsWindow(hwnd) || !IsIconic(hwnd)) return;
-            var placement = new WindowPlacement { length = Marshal.SizeOf<WindowPlacement>() };
-            if (!GetWindowPlacement(hwnd, ref placement)) return;
-            var cloaked = 1;
-            DwmSetWindowAttribute(hwnd, 13, ref cloaked, sizeof(int));
-            ShowWindow(hwnd, 4);
-            await Task.Delay(320);
-            var bitmap = CaptureWindowBitmap(hwnd, 480, 300);
-            ShowWindow(hwnd, 6);
-            cloaked = 0;
-            DwmSetWindowAttribute(hwnd, 13, ref cloaked, sizeof(int));
-            SetWindowPlacement(hwnd, ref placement);
+            if (!IsWindow(hwnd)) return;
+            BitmapSource? bitmap;
+            if (IsIconic(hwnd))
+            {
+                var placement = new WindowPlacement { length = Marshal.SizeOf<WindowPlacement>() };
+                if (!GetWindowPlacement(hwnd, ref placement)) return;
+                var cloaked = 1;
+                DwmSetWindowAttribute(hwnd, 13, ref cloaked, sizeof(int));
+                ShowWindow(hwnd, 4);
+                await Task.Delay(320);
+                bitmap = CaptureWindowBitmap(hwnd, 480, 300);
+                ShowWindow(hwnd, 6);
+                cloaked = 0;
+                DwmSetWindowAttribute(hwnd, 13, ref cloaked, sizeof(int));
+                SetWindowPlacement(hwnd, ref placement);
+            }
+            else
+            {
+                bitmap = CaptureWindowBitmap(hwnd, 480, 300);
+            }
             if (bitmap is null || !IsLoaded) return;
             windowSnapshots[hwnd] = bitmap;
             foreach (var (handle, snapshot) in windowPreviewSlots)
