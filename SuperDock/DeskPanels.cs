@@ -1070,6 +1070,7 @@ internal sealed class DeskBoxWindow : Window
     {
         while (node is not null && !ReferenceEquals(node, gridHost))
         {
+            if (node is Button) return null;
             if (node is Border { Tag: ClipboardNote note }) return note;
             node = node is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node);
         }
@@ -2056,7 +2057,6 @@ internal sealed class DeskBoxWindow : Window
     {
         var card = new Border
         {
-            Width = 270,
             Tag = note,
             Margin = new Thickness(4),
             CornerRadius = new CornerRadius(10),
@@ -2066,23 +2066,31 @@ internal sealed class DeskBoxWindow : Window
             Cursor = Cursors.Hand,
             ToolTip = "点击复制到剪贴板并重新计时 24 小时\n右键删除",
         };
+        var layout = new Grid();
         var content = new StackPanel();
+        double cardWidth;
         if (note.Kind == "image")
         {
             var bitmap = ClipboardNotes.LoadBitmap(note);
             if (bitmap is not null)
             {
+                const double maxWidth = 300;
+                const double maxHeight = 220;
+                var scale = Math.Min(1d, Math.Min(maxWidth / bitmap.Width, maxHeight / bitmap.Height));
+                var displayWidth = Math.Max(60, bitmap.Width * scale);
+                var displayHeight = Math.Max(40, bitmap.Height * scale);
                 var preview = new Image
                 {
                     Source = bitmap,
-                    MaxWidth = 250,
-                    MaxHeight = 150,
+                    Width = displayWidth,
+                    Height = displayHeight,
                     Stretch = Stretch.Uniform,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     Margin = new Thickness(10, 10, 10, 4),
                 };
                 RenderOptions.SetBitmapScalingMode(preview, BitmapScalingMode.HighQuality);
                 content.Children.Add(preview);
+                cardWidth = Math.Max(120, displayWidth + 20);
             }
             else
             {
@@ -2092,12 +2100,13 @@ internal sealed class DeskBoxWindow : Window
                     Foreground = new SolidColorBrush(Color.FromArgb(160, 255, 255, 255)),
                     Margin = new Thickness(12, 12, 12, 4),
                 });
+                cardWidth = 120;
             }
         }
         else
         {
             var text = note.Text.Length > 300 ? note.Text[..300] + "…" : note.Text;
-            content.Children.Add(new TextBlock
+            var block = new TextBlock
             {
                 Text = text,
                 FontSize = 12,
@@ -2105,9 +2114,15 @@ internal sealed class DeskBoxWindow : Window
                 Foreground = new SolidColorBrush(Color.FromArgb(240, 255, 255, 255)),
                 TextWrapping = TextWrapping.Wrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxHeight = 116,
-                Margin = new Thickness(12, 10, 12, 4),
-            });
+                MaxHeight = 204,
+                MaxWidth = 270,
+            };
+            block.Measure(new Size(270, double.PositiveInfinity));
+            var textWidth = Math.Clamp(Math.Ceiling(block.DesiredSize.Width), 60, 270);
+            block.Width = textWidth;
+            block.Margin = new Thickness(12, 10, 12, 4);
+            content.Children.Add(block);
+            cardWidth = textWidth + 26;
         }
         var localTime = DateTimeOffset.FromUnixTimeSeconds(note.Time).ToLocalTime().ToString("HH:mm");
         content.Children.Add(new TextBlock
@@ -2117,16 +2132,39 @@ internal sealed class DeskBoxWindow : Window
             Foreground = new SolidColorBrush(Color.FromArgb(150, 255, 255, 255)),
             Margin = new Thickness(12, 0, 12, 8),
         });
-        card.Child = content;
+        layout.Children.Add(content);
+        var deleteButton = new Button
+        {
+            Content = "✕",
+            Width = 22,
+            Height = 22,
+            FontSize = 10,
+            Foreground = new SolidColorBrush(Color.FromArgb(230, 255, 255, 255)),
+            Background = new SolidColorBrush(Color.FromArgb(150, 18, 22, 32)),
+            BorderThickness = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 6, 6, 0),
+            Opacity = 0,
+            Cursor = Cursors.Hand,
+            Focusable = false,
+            ToolTip = "删除这条便签",
+        };
+        deleteButton.Click += (_, _) => ClipboardNotes.Remove(note);
+        layout.Children.Add(deleteButton);
+        card.Width = cardWidth;
+        card.Child = layout;
         card.MouseEnter += (_, _) =>
         {
             card.Background = new SolidColorBrush(Color.FromArgb(120, 24, 34, 52));
             card.BorderBrush = new SolidColorBrush(Color.FromArgb(120, 255, 255, 255));
+            deleteButton.Opacity = 1;
         };
         card.MouseLeave += (_, _) =>
         {
             card.Background = new SolidColorBrush(Color.FromArgb(84, 16, 22, 34));
             card.BorderBrush = new SolidColorBrush(Color.FromArgb(60, 255, 255, 255));
+            deleteButton.Opacity = 0;
         };
         var menu = new ContextMenu();
         var delete = new MenuItem { Header = "删除这条便签" };

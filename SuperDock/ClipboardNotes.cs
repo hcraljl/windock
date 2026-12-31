@@ -115,24 +115,94 @@ internal static class ClipboardNotes
             if (sequence == lastSequence) return;
             lastSequence = sequence;
             if (Environment.TickCount64 < suppressUntil) return;
-            if (Clipboard.ContainsText(TextDataFormat.UnicodeText))
+            var text = "";
+            try
             {
-                var text = Clipboard.GetText(TextDataFormat.UnicodeText);
-                if (!string.IsNullOrEmpty(text)) AddText(text);
+                if (Clipboard.ContainsText(TextDataFormat.UnicodeText))
+                    text = Clipboard.GetText(TextDataFormat.UnicodeText) ?? "";
+            }
+            catch { }
+            var image = ReadClipboardImage();
+            var placeholder = IsImagePlaceholder(text);
+            if (image is not null && (string.IsNullOrEmpty(text) || placeholder))
+            {
+                AddClipboardImage(image);
                 return;
             }
-            if (!Clipboard.ContainsImage()) return;
-            var image = Clipboard.GetImage();
-            if (image is null) return;
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(image));
-            using var stream = new MemoryStream();
-            encoder.Save(stream);
-            var bytes = stream.ToArray();
-            var hash = Convert.ToHexString(SHA256.HashData(bytes));
-            AddImage(bytes, hash);
+            if (!string.IsNullOrEmpty(text))
+            {
+                AddText(text);
+                return;
+            }
+            if (image is not null) AddClipboardImage(image);
         }
         catch { /* 剪贴板被其它程序占用时跳过这一轮 */ }
+    }
+
+    static bool IsImagePlaceholder(string text)
+    {
+        var value = text.Trim();
+        return value is "图片" or "[图片]" or "图像" or "[图像]" or "image" or "[image]";
+    }
+
+    static BitmapSource? ReadClipboardImage()
+    {
+        foreach (var format in new[] { "PNG", "image/png" })
+        {
+            try
+            {
+                if (!Clipboard.ContainsData(format)) continue;
+                var data = Clipboard.GetData(format);
+                if (data is null) continue;
+                var stream = data as MemoryStream ?? new MemoryStream();
+                if (data is not MemoryStream source) CopyTo(data as Stream, stream);
+                stream.Position = 0;
+                var decoder = new PngBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                if (decoder.Frames.Count > 0) return decoder.Frames[0];
+            }
+            catch { }
+        }
+        try
+        {
+            if (Clipboard.ContainsImage())
+            {
+                var image = Clipboard.GetImage();
+                if (image is not null) return image;
+            }
+        }
+        catch { }
+        try
+        {
+            var data = Clipboard.GetDataObject();
+            if (data is not null && data.GetDataPresent(DataFormats.Bitmap))
+            {
+                if (data.GetData(DataFormats.Bitmap) is BitmapSource source)
+                {
+                    if (source.CanFreeze) source.Freeze();
+                    return source;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    static void CopyTo(Stream? source, MemoryStream target)
+    {
+        if (source is null) return;
+        if (source.CanSeek) source.Position = 0;
+        source.CopyTo(target);
+    }
+
+    static void AddClipboardImage(BitmapSource image)
+    {
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(image));
+        using var stream = new MemoryStream();
+        encoder.Save(stream);
+        var bytes = stream.ToArray();
+        var hash = Convert.ToHexString(SHA256.HashData(bytes));
+        AddImage(bytes, hash);
     }
 
     static void AddText(string text)
