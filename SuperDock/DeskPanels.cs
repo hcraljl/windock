@@ -545,6 +545,8 @@ internal sealed class DeskBoxWindow : Window
         LayoutUpdated += (_, _) => UpdateWindowThumbnails();
         Closed += (_, _) => StopAutoRefresh();
         Closed += (_, _) => ClearWindowThumbnails();
+        ClipboardNotes.Changed += OnClipboardNotesChanged;
+        Closed += (_, _) => ClipboardNotes.Changed -= OnClipboardNotesChanged;
         AttachResizeGrip();
     }
 
@@ -1041,6 +1043,7 @@ internal sealed class DeskBoxWindow : Window
     {
         if (e.ChangedButton != MouseButton.Left || e.Handled) return;
         var source = e.OriginalSource as DependencyObject;
+        if (NoteAt(source) is { } note) { ClipboardNotes.Restore(note); e.Handled = true; return; }
         if (InsideTile(source) || InsideScrollBar(source)) return;
         if (dragCandidate || dragging) ResetDrag();
         var ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
@@ -1063,11 +1066,21 @@ internal sealed class DeskBoxWindow : Window
         e.Handled = true;
     }
 
+    ClipboardNote? NoteAt(DependencyObject? node)
+    {
+        while (node is not null && !ReferenceEquals(node, gridHost))
+        {
+            if (node is Border { Tag: ClipboardNote note }) return note;
+            node = node is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node);
+        }
+        return null;
+    }
+
     bool InsideTile(DependencyObject? node)
     {
         while (node is not null && !ReferenceEquals(node, gridHost))
         {
-            if (node is Border border && border.Tag is string tag && tag.Length > 0 && tileByPath.ContainsKey(tag)) return true;
+            if (node is Border border && border.Tag is string tag && tag.Length > 0 && (tag == "note" || tileByPath.ContainsKey(tag))) return true;
             node = node is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node);
         }
         return false;
@@ -1532,15 +1545,17 @@ internal sealed class DeskBoxWindow : Window
         Height = expandedHeight;
     }
 
+    bool AutoFitTab => activeTab == "工作区" || activeTab == "便签";
+
     void QueueWorkspaceAutoFit()
     {
-        if (manualSize || collapsed || activeTab != "工作区") return;
+        if (manualSize || collapsed || !AutoFitTab) return;
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(FitHeightToContent));
     }
 
     void FitHeightToContent()
     {
-        if (manualSize || collapsed || activeTab != "工作区" || contentScroll is null) return;
+        if (manualSize || collapsed || !AutoFitTab || contentScroll is null) return;
         var extent = contentScroll.ExtentHeight;
         var viewport = contentScroll.ViewportHeight;
         if (extent <= 0 || viewport <= 0) return;
@@ -1906,6 +1921,7 @@ internal sealed class DeskBoxWindow : Window
         var categories = new List<string> { "工作区" };
         categories.AddRange(DeskOrganizer.AllCategories.Select(DeskOrganizer.CategoryName)
             .Where(name => items.Any(i => DeskOrganizer.CategoryName(i.Cat) == name)));
+        categories.Add("便签");
         if (activeTab == "全部" || !categories.Contains(activeTab)) activeTab = categories[0];
         foreach (var tab in categories)
         {
@@ -1971,6 +1987,15 @@ internal sealed class DeskBoxWindow : Window
         if (marqueeBox is not null) marqueeBox.Visibility = Visibility.Collapsed;
         marqueeActive = false;
         marqueeBase = null;
+        if (activeTab == "便签")
+        {
+            selectedPaths.Clear();
+            anchorPath = null;
+            iconGrid.Visibility = Visibility.Visible;
+            listPanel.Visibility = Visibility.Collapsed;
+            BuildNotesGrid();
+            return;
+        }
         var visible = SelectedItems();
         var visiblePaths = new HashSet<string>(visible.Select(i => i.FullPath), StringComparer.OrdinalIgnoreCase);
         selectedPaths.RemoveWhere(path => !visiblePaths.Contains(path));
@@ -1997,6 +2022,118 @@ internal sealed class DeskBoxWindow : Window
         RefreshSelectionVisuals();
         EnsureMinimizedSnapshots();
         QueueWorkspaceAutoFit();
+    }
+
+    void OnClipboardNotesChanged()
+    {
+        if (activeTab != "便签") return;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (activeTab == "便签") BuildGrid();
+        }));
+    }
+
+    void BuildNotesGrid()
+    {
+        var list = ClipboardNotes.Items;
+        if (list.Count == 0)
+        {
+            iconGrid.Children.Add(new TextBlock
+            {
+                Text = "便签为空 · 复制文字或图片后会自动出现在这里（保留 24 小时）",
+                FontSize = 11.5,
+                Foreground = new SolidColorBrush(Color.FromArgb(150, 255, 255, 255)),
+                Margin = new Thickness(18, 26, 0, 0),
+            });
+            QueueWorkspaceAutoFit();
+            return;
+        }
+        foreach (var note in list) iconGrid.Children.Add(BuildNoteCard(note));
+        QueueWorkspaceAutoFit();
+    }
+
+    Border BuildNoteCard(ClipboardNote note)
+    {
+        var card = new Border
+        {
+            Width = 270,
+            Tag = note,
+            Margin = new Thickness(4),
+            CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(Color.FromArgb(84, 16, 22, 34)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(60, 255, 255, 255)),
+            BorderThickness = new Thickness(1),
+            Cursor = Cursors.Hand,
+            ToolTip = "点击复制到剪贴板并重新计时 24 小时\n右键删除",
+        };
+        var content = new StackPanel();
+        if (note.Kind == "image")
+        {
+            var bitmap = ClipboardNotes.LoadBitmap(note);
+            if (bitmap is not null)
+            {
+                var preview = new Image
+                {
+                    Source = bitmap,
+                    MaxWidth = 250,
+                    MaxHeight = 150,
+                    Stretch = Stretch.Uniform,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(10, 10, 10, 4),
+                };
+                RenderOptions.SetBitmapScalingMode(preview, BitmapScalingMode.HighQuality);
+                content.Children.Add(preview);
+            }
+            else
+            {
+                content.Children.Add(new TextBlock
+                {
+                    Text = "图片已失效",
+                    Foreground = new SolidColorBrush(Color.FromArgb(160, 255, 255, 255)),
+                    Margin = new Thickness(12, 12, 12, 4),
+                });
+            }
+        }
+        else
+        {
+            var text = note.Text.Length > 300 ? note.Text[..300] + "…" : note.Text;
+            content.Children.Add(new TextBlock
+            {
+                Text = text,
+                FontSize = 12,
+                LineHeight = 17,
+                Foreground = new SolidColorBrush(Color.FromArgb(240, 255, 255, 255)),
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxHeight = 116,
+                Margin = new Thickness(12, 10, 12, 4),
+            });
+        }
+        var localTime = DateTimeOffset.FromUnixTimeSeconds(note.Time).ToLocalTime().ToString("HH:mm");
+        content.Children.Add(new TextBlock
+        {
+            Text = $"{(note.Kind == "image" ? "图片" : "文字")} · {localTime} 复制",
+            FontSize = 10,
+            Foreground = new SolidColorBrush(Color.FromArgb(150, 255, 255, 255)),
+            Margin = new Thickness(12, 0, 12, 8),
+        });
+        card.Child = content;
+        card.MouseEnter += (_, _) =>
+        {
+            card.Background = new SolidColorBrush(Color.FromArgb(120, 24, 34, 52));
+            card.BorderBrush = new SolidColorBrush(Color.FromArgb(120, 255, 255, 255));
+        };
+        card.MouseLeave += (_, _) =>
+        {
+            card.Background = new SolidColorBrush(Color.FromArgb(84, 16, 22, 34));
+            card.BorderBrush = new SolidColorBrush(Color.FromArgb(60, 255, 255, 255));
+        };
+        var menu = new ContextMenu();
+        var delete = new MenuItem { Header = "删除这条便签" };
+        delete.Click += (_, _) => ClipboardNotes.Remove(note);
+        menu.Items.Add(delete);
+        card.ContextMenu = menu;
+        return card;
     }
 
     List<DeskOrganizer.DesktopItem> SelectedItems()

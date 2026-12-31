@@ -26,6 +26,7 @@ public partial class App : Application
             // Updates are manual-only: the dock starts immediately and never phones home on launch.
             var settings=SuperDock.MainWindow.ReadSettings();Theme.Apply(settings.ThemeMode);_=Task.Run(Branding.RefreshShortcuts);
             DeskTidy.Register(settings.ShowDeskOrganize);DeskPanels.EnableWinDToggle(settings.ShowDeskOrganize);DesktopIconHost.RecoverIfOrphaned();
+            ClipboardNotes.Start();
             coordinator=new DockCoordinator(settings);MainWindow=coordinator.Primary;coordinator.Start();ActivityStore.Write("启动完成",message:$"windock {typeof(App).Assembly.GetName().Version!.ToString(3)} · {coordinator.Docks.Count} 个显示器");
             if(action!=null)Dispatcher.BeginInvoke(new Action(()=>DeskPanels.RunAction(action)),DispatcherPriority.ApplicationIdle);
             // 更新流程（源始终是 GitHub Releases）：启动自动更新（可跳过）+ 运行中仅提醒。
